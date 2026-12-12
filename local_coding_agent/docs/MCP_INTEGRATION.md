@@ -95,6 +95,13 @@ command = "python"
 args = ["-m", "local_coding_agent", "serve-mcp", "--workspace", "."]
 ```
 
+Running setup again updates the server's `command` and `args`. It keeps
+settings such as `enabled`, `cwd`, tool filters and nested environment tables.
+On Python 3.10, install `tomli` to update an existing nonempty TOML file.
+If validation fails, the writer leaves the file untouched. Check the TOML
+syntax and use a separate `[mcp_servers.local-coding-agent]` table, then
+preview with `local-agent init-mcp --codex` before retrying with `--write`.
+
 `--chatgpt` remains available as a legacy alias for `--codex`.
 
 ### ChatGPT Developer Mode

@@ -9,12 +9,7 @@ from threading import Event, Thread
 from typing import Any
 
 from ..atomizer import TaskBudget, preflight
-from ..context_manager import (
-    ContextAssembler,
-    HarnessState,
-    compact_tool_exchanges,
-    purge_diff_residues,
-)
+from ..context_manager import compact_tool_exchanges, focus_large_read
 from ..prescriptions import json_syntax_prescription, prescribe_all, tool_policy_prescription, test_failure_prescription
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
 from ..ollama_adapter import classify_backend_error
@@ -82,6 +77,7 @@ class Controller:
         if not isinstance(preflight_budget, TaskBudget):
             raise ValueError("preflight_budget must be a TaskBudget")
         self.model = model
+        self._read_window = getattr(getattr(model, "profile", None), "num_ctx", None)
         self.workspace_root = workspace_root
         self.max_turns = max_turns
         self.max_same_call = max_same_call
@@ -209,6 +205,7 @@ class Controller:
         best_candidate = None
         best_failures = float('inf')
         initial_messages = list(messages)
+        focused_read = False
         for turn in range(1, self.max_turns + self.max_repair_rounds + 1):
             if turn > self.max_turns + repairs:
                 break
@@ -225,9 +222,10 @@ class Controller:
                 )
             audit.append({"event": "model_request", "turn": turn, "message_count": len(messages)})
             try:
-                future = executor.submit(
-                    self.model.chat, messages, tools=self._tools_for_task(task)
-                )
+                menu = self._tools_for_task(task)
+                if focused_read and len(task.files) == 1 and not last_patch and self.max_repair_rounds:
+                    menu = [d for d in menu if d["function"]["name"] in ("propose_patch", "search_text")]
+                future = executor.submit(self.model.chat, messages, tools=menu)
                 while True:
                     try:
                         response = future.result(timeout=0.05)
@@ -302,7 +300,7 @@ class Controller:
                     tool_calls = message["tool_calls"]
                     audit.append({"event": "content_tool_call_compatibility", "turn": turn})
                 else:
-                    allowed = [d["function"]["name"] for d in self._tools_for_task(task)]
+                    allowed = [d["function"]["name"] for d in menu]
                     found = extract_tool_calls(message.get("content") or "", allowed_names=allowed)
                     text_parse_errors = list(found.errors)
                     if found.errors:
@@ -378,6 +376,10 @@ class Controller:
                             else:
                                 result = tools.execute(name, arguments)
                         if name == "read_file":
+                            if type(self._read_window) is int and self._read_window > 0:
+                                # Reserve most of the token window for tools, history and generation.
+                                result = focus_large_read(result, task.goal, self._read_window)
+                                focused_read = "start_line" in result
                             path = arguments.get("path")
                             if isinstance(path, str):
                                 viewed_files.add(path)
@@ -656,6 +658,7 @@ class Controller:
                         best_candidate['audit'] = audit
                         return best_candidate
                     repairs += 1
+                    focused_read = False
                     feedback = test_failure_prescription(verdict.checks, task.files)
                     # Keep original task + latest candidate/failure only. Earlier
                     # tool exchanges and failed patches cannot grow each round.

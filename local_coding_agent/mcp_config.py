@@ -170,36 +170,66 @@ def _render_codex_server_toml(server_name: str, server: dict[str, Any]) -> str:
 
 
 def _merge_codex_server_toml(existing: str, server_name: str, server: dict[str, Any]) -> str:
-    """Replace one Codex MCP table while preserving unrelated TOML settings."""
-    replacement = _render_codex_server_toml(server_name, server).rstrip()
-    text = existing.rstrip()
-    table = _toml_table_name(server_name)
-    section_pattern = re.compile(r"(?m)^\[([^\]\r\n]+)\][ \t]*$")
-    sections = list(section_pattern.finditer(text))
-    target_index = next(
-        (
-            index
-            for index, section in enumerate(sections)
-            if section.group(1).strip() == table
-        ),
-        None,
-    )
+    """Edit only launch fields and verify the complete parsed result before writing."""
+    rendered = _render_codex_server_toml(server_name, server)
+    if not existing.strip():
+        return rendered
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        try:
+            import tomli as tomllib
+        except ImportError:
+            raise ValueError("Install tomli to safely update existing TOML on Python 3.10") from None
 
-    if target_index is None:
-        return f"{text}\n\n{replacement}\n" if text else f"{replacement}\n"
+    expected = tomllib.loads(existing)
+    servers = expected.setdefault("mcp_servers", {})
+    if not isinstance(servers, dict) or not isinstance(servers.get(server_name, {}), dict):
+        raise ValueError("Expected an MCP server table")
+    target = servers.setdefault(server_name, {})
+    target.update(server)
+    lines = existing.splitlines(keepends=True)
+    fields = dict(line.split(" = ", 1) for line in rendered.splitlines()[1:])
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("["):
+            continue
+        try:
+            header = tomllib.loads(line)
+        except ValueError:
+            continue
+        if header != {"mcp_servers": {server_name: {}}}:
+            continue
+        pos = index + 1
+        while pos < len(lines) and not lines[pos].lstrip().startswith("["):
+            match = re.match(r"""^\s*(["']?)(command|args)\1\s*=""", lines[pos])
+            if not match:
+                pos += 1
+                continue
+            key = match.group(2)
+            if key not in fields:
+                raise ValueError("Ambiguous TOML launch fields")
+            end = pos + 1
+            while True:
+                try:
+                    tomllib.loads("".join(lines[pos:end]))
+                    break
+                except ValueError:
+                    if end == len(lines):
+                        raise
+                    end += 1
+            lines[pos:end] = [f"{key} = {fields.pop(key)}\n"]
+            pos += 1
+        if fields:
+            lines[index] = lines[index].rstrip("\n") + "\n"
+            lines[index + 1:index + 1] = [f"{k} = {v}\n" for k, v in fields.items()]
+        merged = "".join(lines)
+        break
+    else:
+        merged = existing.rstrip() + "\n\n" + rendered
 
-    start = sections[target_index].start()
-    end = len(text)
-    for section in sections[target_index + 1 :]:
-        name = section.group(1).strip()
-        if not name.startswith(f"{table}."):
-            end = section.start()
-            break
-
-    prefix = text[:start].rstrip()
-    suffix = text[end:].lstrip()
-    parts = [part for part in (prefix, replacement, suffix) if part]
-    return "\n\n".join(parts) + "\n"
+    if tomllib.loads(merged) != expected:
+        raise ValueError("Cannot safely update this TOML layout")
+    return merged
 
 
 def _read_json_config(path: Path) -> dict[str, Any]:
@@ -312,7 +342,10 @@ def integrate_mcp_config(
                 return _config_read_failure(client, resolved_path, error, dry_run)
         else:
             existing = ""
-        merged_text = _merge_codex_server_toml(existing, server_name, server)
+        try:
+            merged_text = _merge_codex_server_toml(existing, server_name, server)
+        except ValueError as error:
+            return _config_read_failure(client, resolved_path, error, dry_run)
         if dry_run:
             return {
                 "client": client,

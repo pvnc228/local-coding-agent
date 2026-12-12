@@ -294,6 +294,19 @@ def test_failure_prescription(checks: Sequence[Mapping[str, Any]], files: Sequen
         selected = identities + [line[:350] for line in raw_lines if (
             line.startswith(('E ', 'E\t')) or re.match(r'^\w*(?:Error|Exception):', line.strip()) or
             'assert ' in line or any(f in line and (': ' in line or 'line ' in line) for f in files))]
+        diagnostics = []
+        for line in raw_lines:
+            match = re.match(r"^(.*?)\((\d+,\d+)\): (error CS\d+: .*)", line.strip())
+            if match:
+                path = match[1].replace("\\", "/")
+                for name in files:
+                    relative = name.replace("\\", "/")
+                    if path == relative or path.endswith("/" + relative):
+                        detail = match[3].rsplit(" [", 1)[0]
+                        diagnostics.append(f"{relative}({match[2]}): {detail}"[:350])
+                        break
+        if diagnostics:
+            selected = list(dict.fromkeys(diagnostics))
         lines.append(f"exit_code={check.get('exit_code')}; timeout={bool(check.get('timeout'))}")
         lines.extend(selected[:12] if selected else [line[:350] for line in raw_lines[-8:]])
     payload = {'error': 'TEST_CHECK_FAILED', 'issues': lines,

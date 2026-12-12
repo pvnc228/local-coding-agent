@@ -6,10 +6,68 @@ Provides deterministic state tracking and stateless context assembly for local m
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from .task import TaskEnvelope
+
+
+def focus_large_read(result: dict[str, Any], goal: str, limit: int) -> dict[str, Any]:
+    """Keep contiguous source near a goal identifier and separate usage examples."""
+    content = result.get("content")
+    if not isinstance(content, str) or len(json.dumps(result, ensure_ascii=False).encode()) <= limit:
+        return result
+    words = set(re.findall(r"\w{4,}", goal.casefold()))
+    lines = content.splitlines(keepends=True)
+    if not lines:
+        return result
+    scores = []
+    for line in lines:
+        matches = words.intersection(re.findall(r"\w+", line.casefold()))
+        scores.append(sum(5 if "_" in w or any(c.isdigit() for c in w) else 1 for w in matches))
+    if not any(scores):
+        prefix = {**result, "truncated": True}
+        while prefix["content"] and len(json.dumps(prefix, ensure_ascii=False).encode()) > limit:
+            prefix["content"] = prefix["content"][:len(prefix["content"]) // 2]
+        return prefix
+    center = max(range(len(lines)), key=scores.__getitem__)
+    start, stop = max(0, center - 3), min(len(lines), center + 15)
+    examples = []
+    excerpt = "".join(lines[start:stop])
+    new_words = words.difference(re.findall(r"\b(\w+)\s*\(", excerpt.casefold()))
+
+    def example_score(i: int) -> int:
+        calls = re.findall(r"\b(\w+)\s*\(", lines[i].casefold())
+        return scores[i] + 3 * bool(new_words.intersection(calls))
+
+    for i in sorted(range(len(lines)), key=example_score, reverse=True):
+        if not scores[i] or len(examples) >= 6:
+            break
+        if start <= i < stop or lines[i].lstrip().startswith(("//", "#")):
+            continue
+        example = lines[i].strip()
+        if len(example) <= 240 and example not in examples:
+            examples.append(example)
+    focused = {**result, "truncated": True, "start_line": start + 1,
+               "content": excerpt, "other_matching_lines": examples}
+    if not result.get("truncated"):
+        focused["total_lines"] = len(lines)
+    while len(json.dumps(focused, ensure_ascii=False).encode()) > limit:
+        if examples:
+            examples.pop()
+        elif start < center:
+            start += 1
+            focused["start_line"] = start + 1
+            focused["content"] = "".join(lines[start:stop])
+        elif stop > center + 1:
+            stop -= 1
+            focused["content"] = "".join(lines[start:stop])
+        elif focused["content"]:
+            focused["content"] = focused["content"][:len(focused["content"]) // 2]
+        else:
+            return {**result, "content": "", "truncated": True}
+    return focused
 
 
 @dataclass

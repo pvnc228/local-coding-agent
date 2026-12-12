@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from pytest import MonkeyPatch
+
 from local_coding_agent.repository_tools import (
     BoundedRepositoryTools,
     ToolCancelled,
@@ -210,7 +212,8 @@ class RepositoryToolsTests(unittest.TestCase):
         )
         tools = BoundedRepositoryTools(self.workspace, task)
 
-        with patch.dict(os.environ, {"AGENT_ISOLATION_SENTINEL": "must-not-leak"}):
+        with MonkeyPatch.context() as environment:
+            environment.setenv("AGENT_ISOLATION_SENTINEL", "must-not-leak")
             result = tools.execute("run_tests", {"command": command})
 
         self.assertTrue(result["passed"])
@@ -438,7 +441,9 @@ class RunTestsHardeningTests(unittest.TestCase):
             "GITHUB_TOKEN": "g1",
             "AZURE_CLIENT_SECRET": "a1",
         }
-        with patch.dict(os.environ, {**secrets, "LANG": "C.UTF-8"}):
+        with MonkeyPatch.context() as environment:
+            for name, value in {**secrets, "LANG": "C.UTF-8"}.items():
+                environment.setenv(name, value)
             env = BoundedRepositoryTools._isolated_environment()
 
         for name in secrets:

@@ -1,6 +1,8 @@
 """Tests for MCP config generator and integrator."""
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -190,6 +192,57 @@ class TestMcpConfig(unittest.TestCase):
             self.assertIn("serve-mcp", saved)
             self.assertNotIn('"mcpServers"', saved)
 
+    def test_codex_update_keeps_user_fields_and_nested_tables(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "config.toml"
+            original = (
+                '[mcp_servers."demo"] # local\n'
+                "command = 'old-python'\nargs = [\n  'old-arg',\n]\n"
+                "enabled = false\ncwd = 'test'\nstartup_timeout_sec = 45\n"
+                "enabled_tools = ['delegate_code']\n# keep this note\n"
+                "[mcp_servers.demo.env]\nSAMPLE = 'demo'\n"
+                "[other]\ncommand = 'unrelated'\n"
+            )
+            path.write_text(original, encoding="utf-8")
+            options = dict(client="codex", workspace=tmpdir, target_path=path, server_name="demo")
+            preview = integrate_mcp_config(**options, dry_run=True)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            first = integrate_mcp_config(**options)
+            self.assertTrue(first["written"])
+            saved = path.read_text(encoding="utf-8")
+            self.assertEqual(preview["config"], saved)
+            self.assertNotIn("old-python", saved)
+            self.assertNotIn("old-arg", saved)
+            self.assertIn("serve-mcp", saved)
+            self.assertIn(original[original.index("enabled ="):], saved)
+            self.assertEqual(integrate_mcp_config(**options)["config"], saved)
+
+    def test_codex_invalid_toml_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "config.toml"
+            original = b"[mcp_servers.demo]\nargs = [\n"
+            path.write_bytes(original)
+            result = integrate_mcp_config("codex", tmpdir, target_path=path, server_name="demo")
+            self.assertFalse(result["written"])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_codex_cli_reports_failed_preview_and_write(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "config.toml"
+            original = b"[mcp_servers.demo]\nargs = [\n"
+            path.write_bytes(original)
+            for flag in ("--dry-run", "--write"):
+                with self.subTest(flag=flag):
+                    result = subprocess.run(
+                        [sys.executable, "-m", "local_coding_agent", "init-mcp",
+                         "--codex", "--path", str(path), flag],
+                        capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(b"Cannot read existing MCP config", result.stderr)
+                    self.assertNotIn(b"[OK]", result.stdout)
+                    self.assertEqual(path.read_bytes(), original)
+
     def test_auto_detects_codex_client_for_toml_config(self):
         from local_coding_agent.mcp_config import detect_installed_clients
 
@@ -221,7 +274,7 @@ class TestMcpConfig(unittest.TestCase):
             workspace.mkdir()
             with (
                 mock.patch("local_coding_agent.mcp_config.Path.home", return_value=isolated_home),
-                mock.patch.dict("os.environ", {
+                mock.patch("local_coding_agent.mcp_config.os.environ", {
                     "APPDATA": str(isolated_home / "AppData" / "Roaming"),
                     "XDG_CONFIG_HOME": str(isolated_home / ".config"),
                 }),
@@ -242,6 +295,7 @@ class TestMcpConfig(unittest.TestCase):
                 profile="qwen3-8b-q6k",
                 dry_run=False,
             )
+            self.assertTrue(res["written"])
             self.assertTrue((cursor_dir / "mcp.json").exists())
             saved = json.loads((cursor_dir / "mcp.json").read_text(encoding="utf-8"))
             self.assertIn("local-coding-agent", saved["mcpServers"])

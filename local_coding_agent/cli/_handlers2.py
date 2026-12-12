@@ -491,14 +491,22 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
         target_path=args.path,
         dry_run=dry_run,
     )
+    failed = False
     if "results" in res:
-        print(f"--- Multi-Client MCP Configuration ({'Preview' if dry_run else 'Applied'}) ---")
+        print(f"--- Multi-Client MCP Configuration ({'Preview' if dry_run else 'Write'}) ---")
         for sub_res in res["results"]:
+            if sub_res.get("status") == "failed":
+                print(f"[ERROR] {sub_res['client']}: {sub_res['error']}", file=sys.stderr)
+                failed = True
+                continue
             status = "[DRY-RUN]" if dry_run else "[OK]"
             print(f"{status} {sub_res['client'].upper()}: {sub_res['path']}")
-        if dry_run:
+        if dry_run and not failed:
             print("\nUse --write to automatically merge these configs into the files.")
     else:
+        if res.get("status") == "failed":
+            print(f"[ERROR] {res['error']}", file=sys.stderr)
+            return 1
         if dry_run:
             print(f"--- MCP Configuration Preview ({args.client}) ---")
             print(f"Target Path: {res['path']}")
@@ -507,7 +515,7 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
             print("\nUse --write to automatically merge this config into the file.")
         else:
             print(f"[OK] Successfully integrated MCP server into: {res['path']}")
-    return 0
+    return 1 if failed else 0
 
 
 def _handle_smoke(args: argparse.Namespace) -> int:
