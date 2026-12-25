@@ -57,10 +57,10 @@ Return only the structured JSON result upon completion.
 3. Execute each tool call through the controller policy layer.
 4. Append tool execution results as `role: tool` messages with matching `tool_name`.
 5. Re-query the model.
-6. Terminate upon receiving a final JSON response, policy error, duplicate tool call, or exceeding `max_turns`.
+6. Terminate upon receiving a final JSON response, policy error, duplicate tool call, or exhausting the context window.
 
 Default task limits:
-- `max_turns: 4`
+- `max_turns`: `None` (no turn cap; the loop stops at the context window limit, while an explicit `--max-turns`/`max_turns` still adds a hard cap)
 - `max_repair_rounds: 2` (CLI `--repair-rounds`, request/MCP `repair_rounds`; hard cap 5)
 - `max_same_call: 1`
 - `max_tool_result_bytes: 32000`

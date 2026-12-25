@@ -85,7 +85,7 @@ received
 - `audit`, `validation`, `verification`, selection, costs, and `applied` fields are controller-owned.
 - Test execution evidence belongs exclusively to the external process runner.
 - Duplicate identical tool calls immediately break the loop to prevent infinite execution.
-- Tasks exceeding `max_turns` are terminated and marked incomplete.
+- By default there is no fixed turn cap: the loop runs until the model finishes or the context window limit is hit. An explicit `max_turns` still terminates the task and marks it incomplete when exceeded.
 
 ---
 

@@ -254,7 +254,6 @@ def _handle_chat(args: argparse.Namespace) -> int:
             run = Controller(
                 client,
                 args.workspace,
-                max_turns=4,
                 blocked_tools={"propose_patch", "run_tests"},
             ).run(task)
             summary = run.get("summary") or ""
@@ -304,7 +303,7 @@ def _handle_chat(args: argparse.Namespace) -> int:
                 files=tuple(files),
                 checks=tuple(checks),
             )
-            run = Controller(client, args.workspace, max_turns=4).run(task)
+            run = Controller(client, args.workspace).run(task)
             result = {
                 "status": "completed" if run.get("status") == "accepted" else "failed",
                 "mode": mode,

@@ -105,14 +105,14 @@ class DelegationService:
         workspaces: Mapping[str, str | Path],
         *,
         model_factory: Callable[[ModelProfile], ModelClient] = build_client,
-        max_turns: int = 4,
+        max_turns: int | None = None,
         max_cached_results: int = 256,
         preflight_budget: TaskBudget = TaskBudget(),
         default_profile: str | None = None,
         endpoint: str | None = None,
         idempotency_dir: str | Path | None = None,
     ) -> None:
-        if max_turns <= 0:
+        if max_turns is not None and (type(max_turns) is not int or max_turns <= 0):
             raise ValueError("max_turns must be positive")
         if max_cached_results <= 0:
             raise ValueError("max_cached_results must be positive")

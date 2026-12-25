@@ -13,6 +13,7 @@ class ModelProfileTests(unittest.TestCase):
                 "devstral-small-2-24b",
                 "gemma4-e2b-q4",
                 "gemma4-e2b-q8",
+                "gemma4-e4b-128k",
                 "gemma4-e4b-q4",
                 "gemma4-e4b-q5",
                 "ling-3.0-tiny-q6k",
@@ -43,6 +44,11 @@ class ModelProfileTests(unittest.TestCase):
         research_profile = get_profile("devstral-small-2-24b")
         self.assertEqual(research_profile.model, "codex-devstral-small-2-24b:latest")
         self.assertEqual(research_profile.num_ctx, 8192)
+
+        gemma_llama = get_profile("gemma4-e4b-128k")
+        self.assertEqual(gemma_llama.provider, "openai")
+        self.assertEqual(gemma_llama.endpoint, "http://127.0.0.1:8080")
+        self.assertEqual(gemma_llama.num_ctx, 131_072)
 
     def test_thinking_profile_explicitly_selects_thinking_budget(self):
         profile = get_profile("qwen3.8-27b-think")

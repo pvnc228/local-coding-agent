@@ -1156,6 +1156,39 @@ class ControllerTests(unittest.TestCase):
         )
         self.assertEqual(len(model.requests), 2)
 
+    def test_default_turn_limit_is_bounded_by_context_not_turn_count(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            files = tuple(f"f{i}.py" for i in range(5))
+            for name in files:
+                (workspace / name).write_text(f"VALUE = {name!r}\n", encoding="utf-8")
+            task = TaskEnvelope(id="unlimited-turns", goal="read all files", files=files)
+            responses = [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": f"call-{i}", "function": {"name": "read_file", "arguments": {"path": name}}}
+                        ],
+                    }
+                }
+                for i, name in enumerate(files)
+            ]
+            responses.append({
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"status": "candidate", "summary": "done", "patch": "", "checks": [], "risks": []}
+                    ),
+                }
+            })
+            model = FakeModel(responses)
+
+            result = Controller(model, workspace).run(task)
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(model.requests), 6)
+
     def test_controller_escalates_on_max_turns_when_attempts_exist(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)

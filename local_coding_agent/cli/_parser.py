@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=list_profiles(), default=_default_profile(), help="Model profile to use (env: LCA_PROFILE)")
     parser.add_argument("--model", help="Override the profile model tag for any installed Ollama/llama.cpp model (e.g. qwen2.5-coder:7b)")
     parser.add_argument("--endpoint", help="Override the profile Ollama endpoint")
-    parser.add_argument("--max-turns", type=int, default=4)
+    parser.add_argument("--max-turns", type=int, default=None, help="Optional hard cap on conversation turns (default: bounded by context window)")
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     del_p.add_argument("--profile", choices=list_profiles(), default=_default_profile(), help="Model profile to use (env: LCA_PROFILE)")
     del_p.add_argument("--model", help="Override the profile model tag for any installed Ollama/llama.cpp model")
     del_p.add_argument("--endpoint", help="Override Ollama/OpenAI endpoint")
-    del_p.add_argument("--max-turns", type=int, default=4, help="Maximum conversation turns")
+    del_p.add_argument("--max-turns", type=int, default=None, help="Optional hard cap on conversation turns (default: bounded by context window)")
     del_p.add_argument('--repair-rounds', type=int, default=2, help='Targeted-check repair rounds, 0 disables scratch verification (0..5)')
     del_p.add_argument('--samples', type=int, default=1, help='Sequential candidate samples (1..5)')
     del_p.add_argument('--strategy', choices=['single', 'tests', 'plan', 'per_file', 'by_files'], default='single', help='Execution strategy; dependent steps accumulate in a private copy')

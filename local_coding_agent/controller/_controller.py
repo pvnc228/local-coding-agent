@@ -52,7 +52,7 @@ class Controller:
         model: ModelClient,
         workspace_root: str,
         *,
-        max_turns: int = 4,
+        max_turns: int | None = None,
         max_same_call: int = 1,
         max_tool_result_bytes: int = 64_000,
         max_files: int = 5,
@@ -68,7 +68,9 @@ class Controller:
         system_contract: str | None = None,
         blocked_tools: set[str] | None = None,
     ) -> None:
-        if max_turns <= 0 or max_same_call <= 0 or max_retries < 0:
+        if max_turns is not None and (type(max_turns) is not int or max_turns <= 0):
+            raise ValueError("controller limits are invalid")
+        if max_same_call <= 0 or max_retries < 0:
             raise ValueError("controller limits are invalid")
         if max_retries > 10:
             raise ValueError("max_retries exceeds hard cap of 10")
@@ -206,8 +208,10 @@ class Controller:
         best_failures = float('inf')
         initial_messages = list(messages)
         focused_read = False
-        for turn in range(1, self.max_turns + self.max_repair_rounds + 1):
-            if turn > self.max_turns + repairs:
+        turn = 0
+        while True:
+            turn += 1
+            if self.max_turns is not None and turn > self.max_turns + repairs:
                 break
             if active_cancel is not None and active_cancel.is_set():
                 return self._failure("failed", "cancelled", "task was cancelled", audit)
@@ -592,7 +596,7 @@ class Controller:
                 last_invalid_candidate = dict(result)
                 last_invalid_candidate["status"] = "rejected"
                 last_invalid_candidate["audit"] = audit
-                if turn < self.max_turns and retries < self.max_retries:
+                if (self.max_turns is None or turn < self.max_turns) and retries < self.max_retries:
                     retries += 1
                     all_issues = [*report.issues, *lint_issues]
                     last_validation_issues[:] = all_issues
@@ -861,11 +865,11 @@ class Controller:
             "checks": list(task.checks),
             "acceptance": list(task.acceptance),
             "limits": {
-                "max_turns": self.max_turns,
                 "max_same_call": self.max_same_call,
                 "max_tool_result_bytes": self.max_tool_result_bytes,
                 "max_files": self.max_files,
                 "max_patch_files": self.max_patch_files,
+                **({"max_turns": self.max_turns} if self.max_turns is not None else {}),
             },
         }
         content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

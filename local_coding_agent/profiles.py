@@ -161,6 +161,26 @@ _PROFILES = {
         keep_alive="10m",
         max_context_length=32_768,
     ),
+    "gemma4-e4b-128k": ModelProfile(
+        name="gemma4-e4b-128k",
+        model="gemma-4-e4b-q4",
+        endpoint="http://127.0.0.1:8080",
+        provider="openai",
+        think=False,
+        temperature=0,
+        num_ctx=131_072,
+        num_predict=2048,
+        keep_alive="10m",
+        max_context_length=131_072,
+        system_contract=(
+            "You are a local coding sub-agent assigned to a single atomic task.\n"
+            "Work only within the task envelope and allowlisted files.\n"
+            "Use the provided tools to inspect the code. When ready, call propose_patch with edits (file, search, replace); "
+            "copy search text byte-for-byte including leading tabs and spaces.\n"
+            "After the patch is proposed, stop calling tools and return only the final JSON without markdown: "
+            "{\"status\":\"candidate\",\"summary\":\"...\",\"patch\":\"\",\"checks\":[],\"risks\":[]}."
+        ),
+    ),
     "gemma4-e4b-q4": ModelProfile(
         name="gemma4-e4b-q4",
         model="codex-gemma4-e4b-q4:latest",
