@@ -58,6 +58,27 @@ _PROFILES = {
         keep_alive="10m",
         max_context_length=393_216,
     ),
+    "qwen3-8b-llama": ModelProfile(
+        name="qwen3-8b-llama",
+        model="qwen3-8b-q6k",
+        endpoint="http://127.0.0.1:8080",
+        provider="openai",
+        think=False,
+        temperature=0,
+        num_ctx=8192,
+        num_predict=4096,
+        keep_alive="10m",
+        max_context_length=32_768,
+        stop=("<|im_end|>", "<|endoftext|>"),
+        system_contract=(
+            "You are a local coding sub-agent assigned to a single atomic task.\n"
+            "Work only within the task envelope and allowlisted files.\n"
+            "Use the provided tools to inspect the code. When ready, call propose_patch with edits (file, search, replace); "
+            "copy search text byte-for-byte including leading tabs, spaces, and newlines.\n"
+            "After propose_patch succeeds, stop calling all tools immediately and return only the final JSON without markdown: "
+            "{\"status\":\"candidate\",\"summary\":\"...\",\"patch\":\"\",\"checks\":[],\"risks\":[]}."
+        ),
+    ),
     "qwen3-8b-q6k": ModelProfile(
         name="qwen3-8b-q6k",
         model="codex-qwen3-8b-q6k:latest",

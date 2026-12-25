@@ -27,6 +27,18 @@ from ._scratch import verify_in_scratch, check_target_issues
 _CONTEXT_OVERFLOW_RE = re.compile(r"exceed_context_size_error|exceeds the available context size")
 _OVERFLOW_NUMBERS_RE = re.compile(r"(\d+)\s*tokens\)?\s*exceeds the available context size \((\d+)")
 
+_FINAL_RESULT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string"},
+        "summary": {"type": "string"},
+        "patch": {"type": "string"},
+        "checks": {"type": "array"},
+        "risks": {"type": "array"},
+    },
+    "required": ["status", "summary", "patch", "checks", "risks"],
+}
+
 
 def _is_context_overflow(error: Exception) -> bool:
     return bool(_CONTEXT_OVERFLOW_RE.search(str(error)))
@@ -44,6 +56,116 @@ def _context_overflow_message(error: Exception) -> str:
         "model context too small for this task's prompt. "
         "Remove files from the task scope or use a profile with a larger num_ctx."
     )
+
+
+def _repair_json_control_chars(text: str) -> str:
+    """Escape raw control characters inside JSON string literals."""
+    out: list[str] = []
+    in_string = False
+    escaping = False
+    for char in text:
+        if not in_string:
+            out.append(char)
+            if char == '"':
+                in_string = True
+            continue
+        if escaping:
+            out.append(char)
+            escaping = False
+            continue
+        if char == "\\":
+            out.append(char)
+            escaping = True
+        elif char == '"':
+            out.append(char)
+            in_string = False
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif ord(char) < 0x20:
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _repair_json_string_quotes(text: str) -> str:
+    """Escape unescaped quotes that sit inside broken JSON string values."""
+    out: list[str] = []
+    in_string = False
+    escaping = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if not in_string:
+            out.append(char)
+            if char == '"':
+                in_string = True
+            index += 1
+            continue
+        if escaping:
+            out.append(char)
+            escaping = False
+            index += 1
+            continue
+        if char == "\\":
+            out.append(char)
+            escaping = True
+            index += 1
+            continue
+        if char == '"':
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead >= length or text[lookahead] in ",}]:":
+                out.append(char)
+                in_string = False
+            else:
+                out.append('\\"')
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _parse_json_object_text(content: Any) -> tuple[dict[str, Any], bool]:
+    """Parse a model JSON object, tolerating malformed string contents."""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("final model response has no JSON content")
+    cleaned = content.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    candidates = [cleaned]
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start and (start, end + 1) != (0, len(cleaned)):
+        candidates.append(cleaned[start : end + 1])
+    last_error: json.JSONDecodeError | None = None
+    for candidate in candidates:
+        fixed = _repair_json_control_chars(candidate)
+        quoted = _repair_json_string_quotes(fixed)
+        for variant in (candidate, fixed, quoted):
+            try:
+                value = json.loads(variant)
+            except json.JSONDecodeError as error:
+                last_error = error
+                continue
+            if not isinstance(value, dict):
+                raise ValueError("final model response must be a JSON object")
+            return value, variant != candidate
+    if last_error is not None:
+        raise last_error
+    raise ValueError("final model response has no JSON content")
 
 
 class Controller:
@@ -183,6 +305,21 @@ class Controller:
         finally:
             completion_event.set()
 
+    def _call_model(
+        self,
+        messages: list[dict[str, Any]],
+        menu: list[dict[str, Any]],
+        response_format: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if response_format is None:
+            return self.model.chat(messages, tools=menu)
+        try:
+            return self.model.chat(messages, tools=menu, response_format=response_format)
+        except TypeError as error:
+            if "response_format" not in str(error):
+                raise
+            return self.model.chat(messages, tools=menu)
+
     def _run_turns(
         self,
         task: TaskEnvelope,
@@ -209,27 +346,75 @@ class Controller:
         initial_messages = list(messages)
         focused_read = False
         turn = 0
+        forced_final_used = False
+        force_final_reason: str | None = None
         while True:
             turn += 1
             if self.max_turns is not None and turn > self.max_turns + repairs:
                 break
             if active_cancel is not None and active_cancel.is_set():
                 return self._failure("failed", "cancelled", "task was cancelled", audit)
-            if self._messages_size(messages) > self.max_context_bytes:
-                messages = self._compact_messages(messages, audit=audit)
-            if self._messages_size(messages) > self.max_context_bytes:
-                return self._failure(
-                    "failed",
-                    "context_limit",
-                    f"cumulative context exceeds max_context_bytes={self.max_context_bytes}",
-                    audit,
-                )
+            forced_final_turn = False
+            if force_final_reason is not None:
+                reason = force_final_reason
+                force_final_reason = None
+                forced_final_messages = self._final_turn_messages(task, last_patch)
+                if forced_final_messages is None:
+                    return self._failure(
+                        "failed",
+                        "context_limit",
+                        f"cumulative context exceeds max_context_bytes={self.max_context_bytes}",
+                        audit,
+                    )
+                messages = forced_final_messages
+                forced_final_used = True
+                forced_final_turn = True
+                audit.append({"event": "forced_final_turn", "reason": reason, "turn": turn})
+            else:
+                if self._messages_size(messages) > self.max_context_bytes:
+                    messages = self._compact_messages(messages, audit=audit)
+                if self._messages_size(messages) > self.max_context_bytes:
+                    if forced_final_used:
+                        return self._failure(
+                            "failed",
+                            "context_limit",
+                            f"cumulative context exceeds max_context_bytes={self.max_context_bytes}",
+                            audit,
+                        )
+                    forced_final_messages = self._final_turn_messages(task, last_patch)
+                    if forced_final_messages is None:
+                        return self._failure(
+                            "failed",
+                            "context_limit",
+                            f"cumulative context exceeds max_context_bytes={self.max_context_bytes}",
+                            audit,
+                        )
+                    messages = forced_final_messages
+                    forced_final_used = True
+                    forced_final_turn = True
+                    audit.append({"event": "forced_final_turn", "reason": "context_limit", "turn": turn})
             audit.append({"event": "model_request", "turn": turn, "message_count": len(messages)})
             try:
-                menu = self._tools_for_task(task)
-                if focused_read and len(task.files) == 1 and not last_patch and self.max_repair_rounds:
+                menu = [] if forced_final_turn else self._tools_for_task(task)
+                if (
+                    not forced_final_turn
+                    and focused_read
+                    and len(task.files) == 1
+                    and not last_patch
+                    and self.max_repair_rounds
+                ):
                     menu = [d for d in menu if d["function"]["name"] in ("propose_patch", "search_text")]
-                future = executor.submit(self.model.chat, messages, tools=menu)
+                response_format = None
+                if forced_final_turn:
+                    response_format = {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "final_result",
+                            "strict": True,
+                            "schema": _FINAL_RESULT_SCHEMA,
+                        },
+                    }
+                future = executor.submit(self._call_model, messages, menu, response_format)
                 while True:
                     try:
                         response = future.result(timeout=0.05)
@@ -258,6 +443,10 @@ class Controller:
                 if backend_kind == "offline":
                     return self._failure("failed", "backend_offline", str(error), audit)
                 if _is_context_overflow(error):
+                    if not forced_final_used:
+                        force_final_reason = "context_overflow"
+                        audit.append({"event": "context_overflow", "turn": turn, "action": "forced_final_turn"})
+                        continue
                     return self._failure(
                         "failed", "context_overflow", _context_overflow_message(error), audit
                     )
@@ -323,8 +512,19 @@ class Controller:
                             "turn": turn,
                             "formats": found.formats_detected,
                         })
+            if forced_final_turn and tool_calls:
+                audit.append({"event": "forced_final_tool_calls_ignored", "turn": turn})
+                if last_patch:
+                    break
+                return self._failure(
+                    "failed",
+                    "context_limit",
+                    f"cumulative context exceeds max_context_bytes={self.max_context_bytes}",
+                    audit,
+                )
             if tool_calls:
                 messages.append(message)
+                scratch_check_passed = False
                 for call in tool_calls:
                     name = None
                     call_id = None
@@ -347,6 +547,7 @@ class Controller:
                             sort_keys=True,
                         )
                         seen_calls[signature] = seen_calls.get(signature, 0) + 1
+                        duplicate_skipped = False
                         if seen_calls[signature] > self.max_same_call:
                             if last_patch:
                                 result = {
@@ -355,6 +556,18 @@ class Controller:
                                     "message": f"{name} already executed with valid patch. Conclude now.",
                                 }
                                 audit.append({"event": "tool_call_skipped_duplicate", "name": name, "turn": turn})
+                                duplicate_skipped = True
+                            elif seen_calls[signature] == self.max_same_call + 1:
+                                result = {
+                                    "ok": True,
+                                    "repeated": True,
+                                    "message": (
+                                        f"{name} was already called with identical arguments; "
+                                        "repeat gives no new information. Change the call or call propose_patch with edits."
+                                    ),
+                                }
+                                audit.append({"event": "tool_call_repeat_instruction", "name": name, "turn": turn})
+                                duplicate_skipped = True
                             else:
                                 return self._failure(
                                     "failed",
@@ -376,39 +589,60 @@ class Controller:
                                     raise ToolCancelled('task was cancelled')
                                 if not verdict.checks:
                                     raise ToolPolicyError(verdict.detail or 'scratch check unavailable')
-                                result = verdict.checks[0]
+                                check_result = verdict.checks[0]
+                                if not last_patch and not verdict.passed:
+                                    result = {
+                                        "ok": False,
+                                        "error_code": "propose_patch_first",
+                                        "message": (
+                                            "No patch has been proposed yet and the check failed on the "
+                                            "unmodified workspace. Call propose_patch with edits; run_tests "
+                                            "will verify the proposed patch."
+                                        ),
+                                        "command": check_result.get("command", command),
+                                        "passed": False,
+                                        "exit_code": check_result.get("exit_code"),
+                                        "evidence": check_result.get("evidence", ""),
+                                        "stdout": "",
+                                        "stderr": "",
+                                    }
+                                    audit.append({"event": "run_tests_before_patch_failed", "turn": turn})
+                                else:
+                                    result = check_result
+                                scratch_check_passed = bool(verdict.passed)
                             else:
                                 result = tools.execute(name, arguments)
-                        if name == "read_file":
-                            if type(self._read_window) is int and self._read_window > 0:
-                                # Reserve most of the token window for tools, history and generation.
-                                result = focus_large_read(result, task.goal, self._read_window)
-                                focused_read = "start_line" in result
-                            path = arguments.get("path")
-                            if isinstance(path, str):
-                                viewed_files.add(path)
-                        elif name == "search_text":
-                            for path in (arguments.get("paths") or list(task.files)):
+                        if not duplicate_skipped:
+                            if name == "read_file":
+                                if type(self._read_window) is int and self._read_window > 0:
+                                    # Reserve most of the token window for tools, history and generation.
+                                    result = focus_large_read(result, task.goal, self._read_window)
+                                    focused_read = "start_line" in result
+                                path = arguments.get("path")
                                 if isinstance(path, str):
                                     viewed_files.add(path)
-                        elif name == "list_files":
-                            for path in result.get("files", []):
-                                if isinstance(path, str):
-                                    viewed_files.add(path)
-                        elif name == "propose_patch":
-                            if result.get("ok", True) is not False:
-                                patch = result.get("patch")
-                                if isinstance(patch, str):
-                                    last_patch[:] = [patch]
-                        if name == "run_tests" and "passed" in result:
-                            observed_checks[arguments["command"]] = {
-                                "command": arguments["command"],
-                                "passed": result["passed"],
-                                "evidence": result["evidence"],
-                                "stdout": result.get("stdout", ""),
-                                "stderr": result.get("stderr", ""),
-                                "exit_code": result.get("exit_code"),
-                            }
+                            elif name == "search_text":
+                                for path in (arguments.get("paths") or list(task.files)):
+                                    if isinstance(path, str):
+                                        viewed_files.add(path)
+                            elif name == "list_files":
+                                for path in result.get("files", []):
+                                    if isinstance(path, str):
+                                        viewed_files.add(path)
+                            elif name == "propose_patch":
+                                if result.get("ok", True) is not False:
+                                    patch = result.get("patch")
+                                    if isinstance(patch, str):
+                                        last_patch[:] = [patch]
+                            if name == "run_tests" and "passed" in result:
+                                observed_checks[arguments["command"]] = {
+                                    "command": arguments["command"],
+                                    "passed": result["passed"],
+                                    "evidence": result["evidence"],
+                                    "stdout": result.get("stdout", ""),
+                                    "stderr": result.get("stderr", ""),
+                                    "exit_code": result.get("exit_code"),
+                                }
                         tool_message: dict[str, Any] = {
                             "role": "tool",
                             "tool_name": name,
@@ -465,6 +699,18 @@ class Controller:
                         audit.append({"event": "tool_result", "name": name or "unknown", "turn": turn})
                     except ToolCancelled:
                         return self._failure("failed", "cancelled", "task was cancelled", audit)
+                if scratch_check_passed and last_patch:
+                    accepted = self._accept_verified_last_patch(
+                        task,
+                        last_patch,
+                        observed_checks,
+                        audit,
+                        active_cancel=active_cancel,
+                        apply=apply,
+                        verified_rounds=verified_rounds,
+                    )
+                    if accepted is not None:
+                        return accepted
                 if text_parse_errors:
                     messages.append({
                         "role": "user",
@@ -492,13 +738,22 @@ class Controller:
                         ensure_ascii=False,
                     ),
                 })
+                if forced_final_turn:
+                    if last_patch:
+                        break
+                    return self._failure(
+                        "failed",
+                        "context_limit",
+                        f"cumulative context exceeds max_context_bytes={self.max_context_bytes}",
+                        audit,
+                    )
                 continue
 
             content = message.get("content")
             try:
-                result = self._parse_final_result(content)
+                parsed_result, json_repaired = self._parse_final_result_checked(content)
             except (TypeError, ValueError, json.JSONDecodeError) as error:
-                if retries < self.max_retries:
+                if not forced_final_turn and retries < self.max_retries:
                     retries += 1
                     attempts.append({"attempt": retries, "reason": "invalid_json"})
                     messages.append(message)
@@ -509,6 +764,8 @@ class Controller:
                     audit.append({"event": "retry", "reason": "invalid_json"})
                     continue
                 attempts.append({"attempt": retries + 1, "reason": "invalid_json"})
+                if forced_final_turn and last_patch:
+                    break
                 return self._escalation(
                     task,
                     reason="invalid_json",
@@ -519,7 +776,9 @@ class Controller:
                     observed_checks=observed_checks,
                     audit=audit,
                 )
-            result = dict(result)
+            if json_repaired:
+                audit.append({"event": "json_repaired_tolerant", "scope": "final_result"})
+            result = dict(parsed_result)
             for controller_field in (
                 "audit",
                 "applied",
@@ -540,6 +799,11 @@ class Controller:
             if "risks" not in result:
                 result["risks"] = []
 
+            lifted, nested_repaired = self._lift_embedded_edits(result)
+            if lifted:
+                audit.append({"event": "embedded_edits_json_normalized"})
+                if nested_repaired:
+                    audit.append({"event": "json_repaired_tolerant", "scope": "embedded_edits"})
             if result.get("edits") and result.get("patch"):
                 result.pop("patch", None)
                 audit.append({"event": "redundant_patch_normalized_to_edits"})
@@ -596,7 +860,13 @@ class Controller:
                 last_invalid_candidate = dict(result)
                 last_invalid_candidate["status"] = "rejected"
                 last_invalid_candidate["audit"] = audit
-                if (self.max_turns is None or turn < self.max_turns) and retries < self.max_retries:
+                if forced_final_turn and last_patch:
+                    break
+                if (
+                    not forced_final_turn
+                    and (self.max_turns is None or turn < self.max_turns)
+                    and retries < self.max_retries
+                ):
                     retries += 1
                     all_issues = [*report.issues, *lint_issues]
                     last_validation_issues[:] = all_issues
@@ -793,6 +1063,118 @@ class Controller:
         if self._scratch_cache is not None and verdict.state in ('passed', 'failed'):
             self._scratch_cache[key] = verdict
         return verdict
+
+    def _accept_verified_last_patch(
+        self,
+        task: TaskEnvelope,
+        last_patch: list[str],
+        observed_checks: dict[str, dict[str, Any]],
+        audit: list[dict[str, Any]],
+        *,
+        active_cancel: Event | None,
+        apply: bool,
+        verified_rounds: int,
+    ) -> dict[str, Any] | None:
+        # Early exit after a passing scratch check: only a fully validated and
+        # independently re-verified tool-proposed patch may be accepted here.
+        if not last_patch or not task.checks or not self.max_repair_rounds:
+            return None
+        patch = last_patch[-1]
+        if not isinstance(patch, str) or not patch.strip():
+            return None
+        candidate: dict[str, Any] = {
+            "status": "candidate",
+            "summary": "Proposed patch verified by targeted scratch check",
+            "patch": patch,
+            "checks": [
+                dict(observed_checks[command])
+                for command in task.checks
+                if command in observed_checks and observed_checks[command].get("passed") is True
+            ],
+            "risks": [],
+        }
+        report = validate_candidate(
+            candidate,
+            task,
+            max_patch_bytes=self.max_patch_bytes,
+            max_patch_files=self.max_patch_files,
+            observed_checks=observed_checks,
+            workspace_root=self.workspace_root,
+        )
+        lint_issues: list[str] = []
+        gate_patch = report.resolved_patch or candidate.get("patch")
+        if report.valid and isinstance(gate_patch, str) and gate_patch.strip():
+            lint_report = lint_patch_in_memory(str(self.workspace_root), gate_patch)
+            if not lint_report.valid:
+                lint_issues = [
+                    f"{d.file}:{d.line}: {d.message}" for d in lint_report.diagnostics
+                ]
+        candidate["validation"] = {
+            "valid": report.valid,
+            "changed_files": list(report.changed_files),
+            "issues": list(report.issues),
+            "lint_issues": lint_issues,
+        }
+        if report.resolved_patch:
+            candidate["patch"] = report.resolved_patch
+            candidate.pop("edits", None)
+        protected_issues = check_target_issues(task, report.changed_files)
+        if protected_issues:
+            report_issues = [*report.issues, *protected_issues]
+            candidate["validation"]["issues"] = report_issues
+            candidate["validation"]["valid"] = False
+            lint_issues.append(report_issues[-1])
+        if not report.valid or lint_issues:
+            return None
+        candidate["status"] = "accepted"
+        candidate["verification"] = {"mode": "none", "rounds": 0}
+        verdict = self._verify_candidate(task, candidate["patch"], active_cancel, audit)
+        candidate["checks"] = verdict.checks
+        candidate["verification"] = {"mode": "scratch", "rounds": verified_rounds + 1}
+        if not verdict.passed:
+            return None
+        audit.append({"event": "candidate_validated", "valid": True})
+        audit.append({"event": "early_accept_after_scratch_check", "turn_verified": verified_rounds + 1})
+        if apply:
+            audit = self._apply_candidate(task, candidate, active_cancel, audit)
+        candidate["audit"] = audit
+        return candidate
+
+    def _final_turn_messages(
+        self, task: TaskEnvelope, last_patch: list[str]
+    ) -> list[dict[str, Any]] | None:
+        instruction = (
+            "Контекст почти заполнен. Не вызывай инструменты. Верни только финальный JSON "
+            '{"status":"candidate","summary":"..."}; последний валидный патч подставит контроллер.'
+        )
+        detailed = {
+            "error": "CONTEXT_LIMIT_REACHED",
+            "instruction": instruction,
+            "goal": task.goal,
+            "files": list(task.files),
+            "last_patch_available": bool(last_patch),
+        }
+        system = {"role": "system", "content": self.system_contract}
+        short = {
+            "role": "user",
+            "content": json.dumps({"instruction": instruction}, ensure_ascii=False, separators=(",", ":")),
+        }
+        candidates = [
+            [
+                system,
+                {
+                    "role": "user",
+                    "content": json.dumps(detailed, ensure_ascii=False, separators=(",", ":")),
+                },
+            ],
+            [system, short],
+            [short],
+            [{"role": "user", "content": "Верни финальный JSON."}],
+        ]
+        for messages in candidates:
+            if self._messages_size(messages) <= self.max_context_bytes:
+                return messages
+        return None
 
     def _run_post_apply_checks(
         self,
@@ -996,29 +1378,35 @@ class Controller:
         return candidates
 
     @staticmethod
+    def _parse_final_result_checked(content: Any) -> tuple[dict[str, Any], bool]:
+        return _parse_json_object_text(content)
+
+    @staticmethod
     def _parse_final_result(content: Any) -> dict[str, Any]:
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("final model response has no JSON content")
-        cleaned = content.strip()
-        if cleaned.startswith("```"):
-            lines = cleaned.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].startswith("```"):
-                lines = lines[:-1]
-            cleaned = "\n".join(lines).strip()
+        return _parse_json_object_text(content)[0]
+
+    @staticmethod
+    def _lift_embedded_edits(result: dict[str, Any]) -> tuple[bool, bool]:
+        patch = result.get("patch")
+        if not isinstance(patch, str):
+            return False, False
+        stripped = patch.strip()
+        if not stripped.startswith(("{", "```")):
+            return False, False
         try:
-            result = json.loads(cleaned)
-        except json.JSONDecodeError:
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                result = json.loads(cleaned[start : end + 1])
+            nested, repaired = _parse_json_object_text(patch)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return False, False
+        edits = nested.get("edits")
+        if not isinstance(edits, list) or not edits:
+            if all(key in nested for key in ("file", "search", "replace")):
+                edits = [{"file": nested["file"], "search": nested["search"], "replace": nested["replace"]}]
             else:
-                raise
-        if not isinstance(result, dict):
-            raise ValueError("final model response must be a JSON object")
-        return result
+                return False, False
+        if not result.get("edits"):
+            result["edits"] = edits
+        result.pop("patch", None)
+        return True, repaired
 
     @staticmethod
     def _failure(status: str, kind: str, message: str, audit: list[dict[str, Any]]) -> dict[str, Any]:

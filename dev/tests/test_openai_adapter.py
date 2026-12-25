@@ -149,6 +149,26 @@ class OpenAICompatibleClientTests(unittest.TestCase):
         self.assertEqual(messages[2]["role"], "tool")
         self.assertEqual(messages[2]["tool_call_id"], "call-1")
 
+    def test_chat_forwards_response_format_json_schema(self):
+        transport = FakeTransport(
+            [(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "{}"}}]}).encode("utf-8"))]
+        )
+        client = OpenAICompatibleClient(openai_profile(), transport=transport)
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": "final_result", "strict": True, "schema": {"type": "object"}},
+        }
+
+        client.chat(
+            [{"role": "user", "content": "finish"}],
+            tools=[],
+            response_format=response_format,
+        )
+
+        payload = json.loads(transport.requests[0]["body"].decode("utf-8"))
+        self.assertEqual(payload["response_format"], response_format)
+        self.assertEqual(payload["tools"], [])
+
     def test_chat_normalizes_content_compat_tool_calls_for_openai_wire(self):
         transport = FakeTransport(
             [(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "{}"}}]}).encode("utf-8"))]

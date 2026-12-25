@@ -191,13 +191,13 @@ class ControllerTests(unittest.TestCase):
                     "tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "allowed.py"}}}],
                 }
             }
-            model = FakeModel([call, call])
+            model = FakeModel([call, call, call])
 
             result = Controller(model, workspace).run(task)
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"]["kind"], "duplicate_tool_call")
-        self.assertEqual(len(model.requests), 2)
+        self.assertEqual(len(model.requests), 3)
 
     def test_controller_fails_on_repeated_list_files_with_default_path(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -218,13 +218,13 @@ class ControllerTests(unittest.TestCase):
                     "tool_calls": [{"function": {"name": "list_files", "arguments": {}}}],
                 }
             }
-            model = FakeModel([default_call, call])
+            model = FakeModel([default_call, call, call])
 
             result = Controller(model, workspace).run(task)
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"]["kind"], "duplicate_tool_call")
-        self.assertEqual(len(model.requests), 2)
+        self.assertEqual(len(model.requests), 3)
 
     def test_controller_recovers_from_malformed_tool_call_json(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -378,7 +378,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result["status"], "accepted")
         self.assertTrue(result["validation"]["valid"])
 
-    def test_controller_fails_when_cumulative_context_exceeds_budget(self):
+    def test_controller_requests_short_final_answer_when_context_budget_exceeded(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)
             (workspace / "allowed.py").write_text("x" * 500, encoding="utf-8")
@@ -418,9 +418,77 @@ class ControllerTests(unittest.TestCase):
 
             result = Controller(model, workspace, max_context_bytes=2000).run(task)
 
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["error"]["kind"], "context_limit")
-        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(model.requests), 2)
+        final_messages = model.requests[1]["messages"]
+        self.assertLessEqual(
+            len(json.dumps(final_messages, ensure_ascii=False).encode("utf-8")),
+            2000,
+        )
+        self.assertEqual(model.requests[1]["tools"], [])
+        self.assertIn("финальный JSON", final_messages[-1]["content"])
+        self.assertTrue(any(e.get("event") == "forced_final_turn" for e in result["audit"]))
+
+    def test_forced_final_turn_requests_json_schema_response_format(self):
+        class StructuredFakeModel(FakeModel):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.response_formats = []
+
+            def chat(self, messages, *, tools=None, response_format=None):
+                self.requests.append(
+                    {"messages": list(messages), "tools": tools, "response_format": response_format}
+                )
+                self.response_formats.append(response_format)
+                return self.responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("x" * 500, encoding="utf-8")
+            task = TaskEnvelope(id="schema-final", goal="прочитать файл", files=("allowed.py",))
+            model = StructuredFakeModel(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": {"path": "allowed.py"},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "status": "candidate",
+                                    "summary": "готово",
+                                    "patch": "",
+                                    "checks": [],
+                                    "risks": [],
+                                }
+                            ),
+                        }
+                    },
+                ]
+            )
+
+            result = Controller(model, workspace, max_context_bytes=2000).run(task)
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertIsNone(model.response_formats[0])
+        final_format = model.response_formats[1]
+        self.assertEqual(final_format["type"], "json_schema")
+        schema = final_format["json_schema"]["schema"]
+        self.assertEqual(
+            schema["required"],
+            ["status", "summary", "patch", "checks", "risks"],
+        )
 
     def test_controller_rejects_invalid_schema_without_crashing(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -483,6 +551,259 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertIn("summary must be a non-empty string", result["escalation"]["validation_issues"])
 
+
+    def test_controller_accepts_valid_last_patch_after_successful_scratch_check(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "src").mkdir()
+            (workspace / "src" / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+            command = f'"{sys.executable}" -B -c "pass"'
+            task = TaskEnvelope(
+                id="early-accept-last-patch",
+                goal="изменить значение",
+                files=("src/value.py",),
+                checks=(command,),
+            )
+            patch = (
+                "diff --git a/src/value.py b/src/value.py\n"
+                "--- a/src/value.py\n"
+                "+++ b/src/value.py\n"
+                "@@ -1 +1 @@\n"
+                "-VALUE = 1\n"
+                "+VALUE = 2\n"
+            )
+            model = FakeModel(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "function": {
+                                        "name": "propose_patch",
+                                        "arguments": {"patch": patch},
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "call-2",
+                                    "function": {
+                                        "name": "run_tests",
+                                        "arguments": {"command": command},
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                ]
+            )
+
+            result = Controller(model, workspace).run(task, apply=True)
+            applied_value = (workspace / "src" / "value.py").read_text(encoding="utf-8")
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["patch"], patch)
+        self.assertEqual(len(model.requests), 2)
+        self.assertIs(result["applied"], True)
+        self.assertEqual(applied_value, "VALUE = 2\n")
+        self.assertEqual(result["verification"]["mode"], "scratch")
+        self.assertTrue(any(e.get("event") == "candidate_validated" for e in result["audit"]))
+        self.assertTrue(
+            any(e.get("event") == "early_accept_after_scratch_check" for e in result["audit"])
+        )
+
+    def test_controller_repairs_control_chars_and_lifts_embedded_edits_from_final_json(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "src").mkdir()
+            (workspace / "src" / "value.txt").write_text("\tVALUE = 1\n", encoding="utf-8")
+            task = TaskEnvelope(
+                id="embedded-edits",
+                goal="fix value",
+                files=("src/value.txt",),
+            )
+            patch_json = (
+                '{"edits":[{"file":"src/value.txt","search":"\tVALUE = 1\n",'
+                '"replace":"\tVALUE = 2\n"}]}'
+            )
+            escaped_patch = patch_json.replace("\\", "\\\\").replace('"', '\\"')
+            content = (
+                '{"status":"candidate","summary":"fix value","patch":"'
+                + escaped_patch
+                + '"}'
+            )
+            model = FakeModel([{"message": {"role": "assistant", "content": content}}])
+
+            result = Controller(model, workspace).run(task)
+
+        self.assertEqual(result["status"], "accepted", result.get("validation"))
+        self.assertIn("\tVALUE = 2", result["patch"])
+        events = [event.get("event") for event in result["audit"]]
+        self.assertIn("embedded_edits_json_normalized", events)
+        self.assertTrue(
+            any(
+                event.get("event") == "json_repaired_tolerant"
+                and event.get("scope") == "final_result"
+                for event in result["audit"]
+            )
+        )
+        self.assertTrue(
+            any(
+                event.get("event") == "json_repaired_tolerant"
+                and event.get("scope") == "embedded_edits"
+                for event in result["audit"]
+            )
+        )
+
+    def test_embedded_edits_still_respect_allowlist(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "src").mkdir()
+            (workspace / "src" / "value.txt").write_text("VALUE = 1\n", encoding="utf-8")
+            (workspace / "src" / "other.txt").write_text("OTHER = 1\n", encoding="utf-8")
+            task = TaskEnvelope(
+                id="embedded-edits-scope",
+                goal="change other file",
+                files=("src/value.txt",),
+            )
+            patch_json = (
+                '{"edits":[{"file":"src/other.txt","search":"OTHER = 1\\n",'
+                '"replace":"OTHER = 2\\n"}]}'
+            )
+            escaped_patch = patch_json.replace("\\", "\\\\").replace('"', '\\"')
+            content = (
+                '{"status":"candidate","summary":"scope check","patch":"'
+                + escaped_patch
+                + '"}'
+            )
+            model = FakeModel([{"message": {"role": "assistant", "content": content}}])
+
+            result = Controller(model, workspace).run(task)
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertTrue(
+            any("outside task allowlist" in issue for issue in result["validation"]["issues"])
+        )
+        self.assertIn(
+            "embedded_edits_json_normalized",
+            [event.get("event") for event in result["audit"]],
+        )
+
+    def test_failed_run_tests_before_patch_returns_short_guidance(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "src").mkdir()
+            (workspace / "src" / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+            command = (
+                f'"{sys.executable}" -B -c "import pathlib; '
+                "raise SystemExit(0 if pathlib.Path('src/value.py').read_text().strip() == "
+                "'VALUE = 2' else 1)\""
+            )
+            task = TaskEnvelope(
+                id="pre-patch-run-tests",
+                goal="fix value",
+                files=("src/value.py",),
+                checks=(command,),
+            )
+            patch = (
+                "diff --git a/src/value.py b/src/value.py\n"
+                "--- a/src/value.py\n"
+                "+++ b/src/value.py\n"
+                "@@ -1 +1 @@\n"
+                "-VALUE = 1\n"
+                "+VALUE = 2\n"
+            )
+            model = FakeModel(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "run_tests",
+                                        "arguments": {"command": command},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "status": "candidate",
+                                    "summary": "fix value",
+                                    "patch": patch,
+                                    "checks": [],
+                                    "risks": [],
+                                }
+                            ),
+                        }
+                    },
+                ]
+            )
+
+            result = Controller(model, workspace).run(task)
+
+        self.assertEqual(result["status"], "accepted", result.get("validation"))
+        self.assertTrue(
+            any(event.get("event") == "run_tests_before_patch_failed" for event in result["audit"])
+        )
+        tool_message = next(
+            message
+            for message in model.requests[1]["messages"]
+            if message.get("role") == "tool" and message.get("tool_name") == "run_tests"
+        )
+        payload = json.loads(tool_message["content"])
+        self.assertIn("propose_patch", payload["message"])
+        self.assertEqual(payload["stdout"], "")
+        self.assertLess(len(tool_message["content"]), 1000)
+
+    def test_first_repeated_tool_call_returns_hint_instead_of_failing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("VALUE = 42\n", encoding="utf-8")
+            task = TaskEnvelope(id="repeat-hint", goal="read file", files=("allowed.py",))
+            call = {
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"function": {"name": "read_file", "arguments": {"path": "allowed.py"}}}
+                    ],
+                }
+            }
+            final = {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"status": "candidate", "summary": "done", "patch": "", "checks": [], "risks": []}
+                    ),
+                }
+            }
+            model = FakeModel([call, call, final])
+
+            result = Controller(model, workspace).run(task)
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(model.requests), 3)
+        self.assertTrue(
+            any(event.get("event") == "tool_call_repeat_instruction" for event in result["audit"])
+        )
+        tool_messages = [
+            json.loads(message["content"])
+            for message in model.requests[2]["messages"]
+            if message.get("role") == "tool"
+        ]
+        self.assertTrue(any("repeat gives no new information" in item.get("message", "") for item in tool_messages))
 
     def test_controller_reuses_tool_proposed_patch_when_final_json_omits_it(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1229,7 +1550,7 @@ class ControllerTests(unittest.TestCase):
                     ],
                 }
             }
-            model = FakeModel([call, call])
+            model = FakeModel([call, call, call])
 
             result = Controller(model, workspace, max_retries=5).run(task)
 

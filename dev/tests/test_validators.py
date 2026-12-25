@@ -3,7 +3,11 @@ import unittest
 from pathlib import Path
 
 from local_coding_agent.task import TaskEnvelope
-from local_coding_agent.validators import parse_unified_diff, validate_candidate
+from local_coding_agent.validators import (
+    apply_patch,
+    parse_unified_diff,
+    validate_candidate,
+)
 
 
 class CandidateValidatorTests(unittest.TestCase):
@@ -270,6 +274,164 @@ class CandidateValidatorTests(unittest.TestCase):
 
         self.assertFalse(report.valid)
         self.assertTrue(any("does not apply" in issue for issue in report.issues))
+
+    def test_edits_match_escaped_tabs_in_tab_indented_source(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "src" / "allowed.py"
+            target.parent.mkdir()
+            target.write_text("def f():\n\treturn 1\n", encoding="utf-8")
+            report = validate_candidate(
+                {
+                    "status": "candidate",
+                    "summary": "экранированные табы",
+                    "edits": [
+                        {
+                            "file": "src/allowed.py",
+                            "search": "def f():\n\\treturn 1",
+                            "replace": "def f():\n\\treturn 2",
+                        }
+                    ],
+                    "checks": [],
+                    "risks": [],
+                },
+                TaskEnvelope(
+                    id="escaped-tabs",
+                    goal="применить edit с literal \\t",
+                    files=("src/allowed.py",),
+                ),
+                workspace_root=workspace,
+            )
+
+        self.assertTrue(report.valid, report.issues)
+        self.assertIn("+\treturn 2\n", report.resolved_patch)
+
+    def test_edits_match_escaped_newlines_and_crlf(self):
+        for line_ending, search_break in (("\n", "\\n"), ("\r\n", "\\r\\n")):
+            with self.subTest(line_ending=line_ending), tempfile.TemporaryDirectory() as temp_dir:
+                workspace = Path(temp_dir)
+                target = workspace / "src" / "allowed.py"
+                target.parent.mkdir()
+                target.write_bytes(
+                    f"a = 1{line_ending}b = 2{line_ending}".encode("utf-8")
+                )
+                report = validate_candidate(
+                    {
+                        "status": "candidate",
+                        "summary": "экранированные переводы строк",
+                        "edits": [
+                            {
+                                "file": "src/allowed.py",
+                                "search": f"a = 1{search_break}b = 2",
+                                "replace": f"a = 1{search_break}b = 3",
+                            }
+                        ],
+                        "checks": [],
+                        "risks": [],
+                    },
+                    TaskEnvelope(
+                        id="escaped-newlines",
+                        goal="проверить escaped newlines",
+                        files=("src/allowed.py",),
+                    ),
+                    workspace_root=workspace,
+                )
+                self.assertTrue(report.valid, report.issues)
+                self.assertIn("-b = 2\n", report.resolved_patch)
+                self.assertIn("+b = 3\n", report.resolved_patch)
+
+    def test_edits_preserve_real_backslash_sequences_in_csharp_literals(self):
+        source = (
+            "class C\n"
+            "{\n"
+            "\tstring tab = \"\\t\";\n"
+            "\tstring nl = \"\\\\n\";\n"
+            "}\n"
+        )
+        expected = (
+            "class C\n"
+            "{\n"
+            "\tstring changed = \"\\t\";\n"
+            "\tstring nl = \"\\\\n\";\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "src" / "allowed.cs"
+            target.parent.mkdir()
+            target.write_text(source, encoding="utf-8")
+            report = validate_candidate(
+                {
+                    "status": "candidate",
+                    "summary": "сохранить C# escape-последовательности",
+                    "edits": [
+                        {
+                            "file": "src/allowed.cs",
+                            "search": (
+                                "class C\n"
+                                "{\n"
+                                "\\tstring tab = \"\\t\";\n"
+                                "\\tstring nl = \"\\\\n\";\n"
+                                "}"
+                            ),
+                            "replace": (
+                                "class C\n"
+                                "{\n"
+                                "\\tstring changed = \"\\t\";\n"
+                                "\\tstring nl = \"\\\\n\";\n"
+                                "}"
+                            ),
+                        }
+                    ],
+                    "checks": [],
+                    "risks": [],
+                },
+                TaskEnvelope(
+                    id="csharp-escapes",
+                    goal="сохранить literal backslash sequences",
+                    files=("src/allowed.cs",),
+                ),
+                workspace_root=workspace,
+            )
+            self.assertTrue(report.valid, report.issues)
+            applied, detail = apply_patch(workspace, report.resolved_patch)
+            self.assertTrue(applied, detail)
+            self.assertEqual(target.read_text(encoding="utf-8"), expected)
+
+    def test_edits_normalize_escaped_whitespace_in_replace(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "src" / "allowed.py"
+            target.parent.mkdir()
+            target.write_text("def f():\n\treturn 1\n", encoding="utf-8")
+            report = validate_candidate(
+                {
+                    "status": "candidate",
+                    "summary": "экранированный replace",
+                    "edits": [
+                        {
+                            "file": "src/allowed.py",
+                            "search": "\\treturn 1",
+                            "replace": "\\treturn 2\\n\\t# done",
+                        }
+                    ],
+                    "checks": [],
+                    "risks": [],
+                },
+                TaskEnvelope(
+                    id="escaped-replace",
+                    goal="нормализовать escaped whitespace в replace",
+                    files=("src/allowed.py",),
+                ),
+                workspace_root=workspace,
+            )
+            self.assertTrue(report.valid, report.issues)
+            applied, detail = apply_patch(workspace, report.resolved_patch)
+            self.assertTrue(applied, detail)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                "def f():\n\treturn 2\n\t# done\n",
+            )
 
 
 class UnifiedDiffParseTests(unittest.TestCase):

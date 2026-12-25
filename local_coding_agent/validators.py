@@ -37,6 +37,73 @@ def _split_edit_lines(text: str) -> list[str]:
     return lines
 
 
+def _normalize_escaped_whitespace_edit(text: str) -> str:
+    """Decode literal ``\\t``/``\\n``/``\\r`` sent by models as whitespace.
+
+    Only unescaped sequences outside quotes are converted, so real C#/source
+    escapes such as ``"\\t"`` or ``"\\\\n"`` stay literal.
+    """
+
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    quote: str | None = None
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote or char == "\n":
+                quote = None
+            index += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            out.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            next_char = text[index + 1]
+            if (
+                next_char == "r"
+                and index + 3 < length
+                and text[index + 2] == "\\"
+                and text[index + 3] == "n"
+            ):
+                out.append("\n")
+                index += 4
+                continue
+            if next_char in {"t", "n", "r"}:
+                out.append("\t" if next_char == "t" else "\n")
+                index += 2
+                continue
+            if next_char == "\\":
+                out.append("\\\\")
+                index += 2
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _match_edit_block(
+    content: str, search: str, replace: str
+) -> tuple[str, str, int]:
+    count = content.count(search)
+    if count != 0:
+        return search, replace, count
+    candidate = _normalize_escaped_whitespace_edit(search)
+    if candidate == search:
+        return search, replace, 0
+    candidate_count = content.count(candidate)
+    if candidate_count == 0:
+        return search, replace, 0
+    return candidate, _normalize_escaped_whitespace_edit(replace), candidate_count
+
+
 def _build_edit_diff(
     path: str,
     search: str,
@@ -144,14 +211,9 @@ def resolve_edits(
             search = e["search"]
             replace = e["replace"]
             raw_path = e["raw_path"]
-            count = original_content.count(search)
-            if count == 0 and "\\n" in search:
-                candidate_search = search.replace("\\r\\n", "\n").replace("\\n", "\n")
-                if original_content.count(candidate_search) > 0:
-                    search = candidate_search
-                    count = original_content.count(search)
-                    if "\\n" in replace:
-                        replace = replace.replace("\\r\\n", "\n").replace("\\n", "\n")
+            search, replace, count = _match_edit_block(
+                original_content, search, replace
+            )
             if count == 0:
                 issues.append(f"edit search block not found: {raw_path}")
                 continue
@@ -204,14 +266,9 @@ def resolve_edits(
                 search = e["search"]
                 replace = e["replace"]
                 raw_path = e["raw_path"]
-                count = current_content.count(search)
-                if count == 0 and "\\n" in search:
-                    candidate_search = search.replace("\\r\\n", "\n").replace("\\n", "\n")
-                    if current_content.count(candidate_search) > 0:
-                        search = candidate_search
-                        count = current_content.count(search)
-                        if "\\n" in replace:
-                            replace = replace.replace("\\r\\n", "\n").replace("\\n", "\n")
+                search, replace, count = _match_edit_block(
+                    current_content, search, replace
+                )
                 if count == 0:
                     issues.append(f"edit search block not found: {raw_path}")
                     file_ok = False

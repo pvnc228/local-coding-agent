@@ -271,7 +271,13 @@ class OllamaClient:
         self.profile = profile
         self._transport = transport or UrllibTransport(profile.endpoint)
 
-    def chat(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         options: dict[str, Any] = {
             "temperature": self.profile.temperature,
             "num_ctx": self.profile.num_ctx,
@@ -305,6 +311,15 @@ class OllamaClient:
             payload["think"] = self.profile.think
         if tools is not None:
             payload["tools"] = tools
+        if response_format is not None:
+            schema = None
+            json_schema = response_format.get("json_schema") if isinstance(response_format, dict) else None
+            if isinstance(json_schema, dict):
+                schema = json_schema.get("schema")
+            if isinstance(schema, dict):
+                payload["format"] = schema
+            elif isinstance(response_format, dict) and response_format.get("type") == "json_object":
+                payload["format"] = "json"
         if not hasattr(self._transport, "stream"):
             return _sanitize_response(self.profile, self._request_json("POST", "/api/chat", payload))
 
@@ -481,7 +496,13 @@ class OpenAICompatibleClient:
         messages.append({"role": "user", "content": prompt})
         return self.chat(messages)
 
-    def chat(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         openai_messages: list[dict[str, Any]] = []
         pending_call_ids: list[str] = []
         for message in _sanitize_messages(messages):
@@ -540,6 +561,8 @@ class OpenAICompatibleClient:
             payload["stop"] = list(self.profile.stop)
         if tools is not None:
             payload["tools"] = tools
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         try:
             return self._chat_once(payload)

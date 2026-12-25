@@ -25,6 +25,7 @@ class ModelProfileTests(unittest.TestCase):
                 "qwen2.5-coder-14b-q6k",
                 "qwen2.5-coder-7b-q4",
                 "qwen2.5-coder-7b-q5",
+                "qwen3-8b-llama",
                 "qwen3-8b-q6k",
                 "qwen3-coder-30b",
                 "qwen3-coder-30b-iq2",
@@ -49,6 +50,17 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(gemma_llama.provider, "openai")
         self.assertEqual(gemma_llama.endpoint, "http://127.0.0.1:8080")
         self.assertEqual(gemma_llama.num_ctx, 131_072)
+        self.assertEqual(gemma_llama.num_predict, 2048)
+        self.assertIn("call propose_patch", gemma_llama.system_contract)
+
+        qwen_llama = get_profile("qwen3-8b-llama")
+        self.assertEqual(qwen_llama.provider, "openai")
+        self.assertEqual(qwen_llama.endpoint, "http://127.0.0.1:8080")
+        self.assertEqual(qwen_llama.num_ctx, 8192)
+        self.assertEqual(qwen_llama.num_predict, 4096)
+        self.assertEqual(qwen_llama.stop, ("<|im_end|>", "<|endoftext|>"))
+        self.assertIn("byte-for-byte", qwen_llama.system_contract)
+        self.assertIn("stop calling all tools", qwen_llama.system_contract)
 
     def test_thinking_profile_explicitly_selects_thinking_budget(self):
         profile = get_profile("qwen3.8-27b-think")
