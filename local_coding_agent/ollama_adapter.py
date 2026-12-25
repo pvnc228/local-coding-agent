@@ -483,14 +483,39 @@ class OpenAICompatibleClient:
 
     def chat(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         openai_messages: list[dict[str, Any]] = []
+        pending_call_ids: list[str] = []
         for message in _sanitize_messages(messages):
             role = message.get("role")
             content = message.get("content", "")
             converted: dict[str, Any] = {"role": role, "content": content or ""}
-            if "tool_calls" in message:
-                converted["tool_calls"] = message["tool_calls"]
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                normalized_calls = []
+                for index, call in enumerate(tool_calls):
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    call_id = call.get("id") or f"call_{len(openai_messages)}_{index}"
+                    arguments = function.get("arguments", {})
+                    if not isinstance(arguments, str):
+                        arguments = json.dumps(arguments, ensure_ascii=False)
+                    normalized_calls.append(
+                        {
+                            "id": call_id,
+                            "type": call.get("type") or "function",
+                            "function": {"name": function.get("name", ""), "arguments": arguments},
+                        }
+                    )
+                    pending_call_ids.append(call_id)
+                if normalized_calls:
+                    converted["tool_calls"] = normalized_calls
             if role == "tool":
-                converted["tool_call_id"] = message.get("tool_call_id") or "call_0"
+                call_id = message.get("tool_call_id")
+                if not call_id and pending_call_ids:
+                    call_id = pending_call_ids.pop(0)
+                converted["tool_call_id"] = call_id or "call_0"
+            elif "tool_calls" not in converted:
+                pending_call_ids.clear()
             if "name" in message:
                 converted["name"] = message["name"]
             openai_messages.append(converted)

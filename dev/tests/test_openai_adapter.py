@@ -149,6 +149,34 @@ class OpenAICompatibleClientTests(unittest.TestCase):
         self.assertEqual(messages[2]["role"], "tool")
         self.assertEqual(messages[2]["tool_call_id"], "call-1")
 
+    def test_chat_normalizes_content_compat_tool_calls_for_openai_wire(self):
+        transport = FakeTransport(
+            [(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "{}"}}]}).encode("utf-8"))]
+        )
+        client = OpenAICompatibleClient(openai_profile(), transport=transport)
+
+        client.chat(
+            [
+                {"role": "system", "content": "contract"},
+                {"role": "user", "content": "task"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "propose_patch", "arguments": {"edits": []}}}
+                    ],
+                },
+                {"role": "tool", "tool_name": "propose_patch", "content": '{"ok": true}'},
+            ]
+        )
+
+        messages = json.loads(transport.requests[0]["body"].decode("utf-8"))["messages"]
+        call = messages[2]["tool_calls"][0]
+        self.assertEqual(call["type"], "function")
+        self.assertTrue(call["id"])
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"edits": []})
+        self.assertEqual(messages[3]["tool_call_id"], call["id"])
+
     def test_chat_maps_sampling_options_and_stop(self):
         transport = FakeTransport(
             [

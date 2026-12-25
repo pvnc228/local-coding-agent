@@ -10,6 +10,8 @@ Local Coding Agent features a compliant **Model Context Protocol (MCP)** server 
 1. A host agent (Claude, Cursor, Roo or Windsurf) calls the MCP server (`mcp_server.py`) over MCP stdio (2026-07-28).
 2. The server hands the task to `DelegationService` and the worker pool.
 3. They run the bounded controller, which talks to the local Ollama model through `/api/chat`.
+
+If the stdio server restarts, completed results are loaded from the per-workspace idempotency store under `~/.local_coding_agent/idempotency`. Retrying a `request_id` after a reconnect returns the stored result instead of calling the model again.
 4. The controller validates the result, runs the post-checks and returns a verified patch or a rejection.
 
 ---

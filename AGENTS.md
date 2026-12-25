@@ -25,6 +25,7 @@ Tests live in `dev/tests`, build scripts in `dev/tools`.
 - **Skill sync:** when task contracts or subcommands change, update both `skills/local-coding-agent/SKILL.md` and `_EMBEDDED_SKILL_MD` in `local_coding_agent/skill_config.py`.
 - **Cross-platform:** output and paths must work on Windows, Linux and macOS.
 - **Tests first:** add a test that shows the required behaviour, then change the code.
+- **Experiment cleanup:** stop every local model server (`llama-server`, Ollama, etc.) and other background helper started for a test or experiment before finishing; verify the process and its port are gone.
 - **Git:** do not commit, push, tag or release unless the user asks.
 
 Maintainers may keep extra local rules in the git-ignored `.agents/` folder. Read them if they exist.

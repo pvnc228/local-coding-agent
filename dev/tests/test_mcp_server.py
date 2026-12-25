@@ -1,7 +1,9 @@
 import asyncio
 import json
+import os
 import sys
 import tempfile
+import threading
 import time
 from threading import Event
 import unittest
@@ -200,6 +202,100 @@ build_server(service).run(transport="stdio")
         self.assertEqual([tool.name for tool in tools], ["delegate_code"])
         self.assertFalse(result.is_error)
         self.assertEqual(result.structured_content["status"], "accepted")
+
+    def test_generated_config_discovers_and_reconnects_without_duplicate_model_call(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from mcp.client.session import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+
+        from local_coding_agent.mcp_config import generate_mcp_config_dict
+
+        model_calls = []
+        calls_lock = threading.Lock()
+
+        class FakeOllamaHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                with calls_lock:
+                    model_calls.append(time.perf_counter())
+                content = json.dumps(
+                    {
+                        "status": "candidate",
+                        "summary": "ok",
+                        "patch": "",
+                        "checks": [],
+                        "risks": [],
+                    }
+                )
+                body = (
+                    json.dumps(
+                        {"message": {"role": "assistant", "content": content}, "done": True}
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllamaHandler)
+        http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        http_thread.start()
+        arguments = {
+            "request_id": "reconnect-1",
+            "workspace_ref": "workspace",
+            "task": {"id": "reconnect-task", "goal": "read allowed.py", "files": ["allowed.py"]},
+        }
+        try:
+            with tempfile.TemporaryDirectory() as workspace_dir, tempfile.TemporaryDirectory() as home_dir:
+                workspace = Path(workspace_dir)
+                (workspace / "allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+                config = generate_mcp_config_dict(
+                    workspace=workspace,
+                    profile="qwen2.5-1.5b",
+                    endpoint=f"http://127.0.0.1:{httpd.server_address[1]}",
+                )
+                server_config = config["mcpServers"]["local-coding-agent"]
+                env = dict(os.environ)
+                env["HOME"] = home_dir
+                env["USERPROFILE"] = home_dir
+
+                async def connect_and_call():
+                    params = StdioServerParameters(
+                        command=server_config["command"],
+                        args=server_config["args"],
+                        cwd=str(Path(__file__).parents[2]),
+                        env=env,
+                    )
+                    async with stdio_client(params) as (read, write):
+                        async with ClientSession(read, write) as session:
+                            await session.discover()
+                            tools = await session.list_tools()
+                            started = time.perf_counter()
+                            result = await session.call_tool("delegate_code", arguments)
+                            return [tool.name for tool in tools.tools], result, time.perf_counter() - started
+
+                first_names, first_result, first_elapsed = asyncio.run(connect_and_call())
+                second_names, second_result, second_elapsed = asyncio.run(connect_and_call())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        self.assertEqual(first_names, ["delegate_code"])
+        self.assertEqual(second_names, ["delegate_code"])
+        self.assertFalse(first_result.is_error)
+        self.assertFalse(second_result.is_error)
+        self.assertEqual(first_result.structured_content["status"], "accepted")
+        self.assertEqual(second_result.structured_content, first_result.structured_content)
+        self.assertEqual(len(model_calls), 1)
+        self.assertGreater(second_elapsed, 0)
+        self.assertGreater(first_elapsed, 0)
 
     def test_sync_compatibility_path_does_not_block_async_event_loop(self):
         service = BlockingService()

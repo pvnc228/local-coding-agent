@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
 import sys
 import time
 from collections import OrderedDict
@@ -22,6 +24,10 @@ from .task import TaskEnvelope
 from .quality import run_quality
 
 
+
+
+def default_idempotency_dir() -> Path:
+    return Path.home() / ".local_coding_agent" / "idempotency"
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,7 @@ class DelegationService:
         preflight_budget: TaskBudget = TaskBudget(),
         default_profile: str | None = None,
         endpoint: str | None = None,
+        idempotency_dir: str | Path | None = None,
     ) -> None:
         if max_turns <= 0:
             raise ValueError("max_turns must be positive")
@@ -129,6 +136,11 @@ class DelegationService:
         self.endpoint = endpoint
         self._cache: OrderedDict[tuple[str, str, str], _CachedResult] = OrderedDict()
         self._cache_lock = RLock()
+        self._idempotency_dir = Path(idempotency_dir) if idempotency_dir is not None else None
+        if self._idempotency_dir is not None:
+            with self._cache_lock:
+                for reference in registered:
+                    self._load_persisted_locked(reference)
 
     def delegate(
         self,
@@ -151,6 +163,9 @@ class DelegationService:
             fingerprint = self._fingerprint(request)
             with self._cache_lock:
                 cached = self._cache.get(cache_key)
+                if cached is None:
+                    self._load_persisted_locked(request.workspace_ref)
+                    cached = self._cache.get(cache_key)
                 if cached is None:
                     if len(self._cache) >= self._max_cached_results:
                         for stale_key, stale_record in self._cache.items():
@@ -206,7 +221,11 @@ class DelegationService:
                 with self._cache_lock:
                     cached.result = copy.deepcopy(normalized)
                     cached.completed.set()
-                    self._evict_completed_results()
+                    evicted = self._evict_completed_results()
+                    self._save_persisted_locked(request.workspace_ref)
+                    for reference in evicted:
+                        if reference != request.workspace_ref:
+                            self._save_persisted_locked(reference)
                 self._mirror_desktop_task(request, normalized)
             return copy.deepcopy(normalized)
         finally:
@@ -397,15 +416,121 @@ class DelegationService:
             "patch": proposal.get("patch", ""),
         }
 
-    def _evict_completed_results(self) -> None:
+    def _idempotency_path(self, workspace_ref: str) -> Path | None:
+        if self._idempotency_dir is None:
+            return None
+        workspace = self._workspaces.get(workspace_ref)
+        if workspace is None:
+            return None
+        digest = hashlib.sha256(os.path.normcase(str(workspace)).encode("utf-8")).hexdigest()[:32]
+        return self._idempotency_dir / f"{digest}.json"
+
+    def _load_persisted_locked(self, workspace_ref: str) -> None:
+        path = self._idempotency_path(workspace_ref)
+        if path is None:
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        entries = payload.get("entries") if isinstance(payload, Mapping) else None
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            caller_id = entry.get("caller_id")
+            request_id = entry.get("request_id")
+            result = entry.get("result")
+            request_mapping = entry.get("request")
+            if (
+                not isinstance(caller_id, str)
+                or not caller_id.strip()
+                or not isinstance(request_id, str)
+                or not isinstance(result, Mapping)
+                or not isinstance(request_mapping, Mapping)
+            ):
+                continue
+            try:
+                request = DelegationRequest.from_mapping(request_mapping)
+            except (TypeError, ValueError):
+                continue
+            fingerprint = entry.get("fingerprint")
+            if (
+                request.request_id != request_id
+                or request.workspace_ref != workspace_ref
+                or fingerprint != self._fingerprint(request)
+            ):
+                continue
+            key = (caller_id, workspace_ref, request_id)
+            if key not in self._cache:
+                record = _CachedResult(
+                    fingerprint=fingerprint,
+                    completed=Event(),
+                    result=copy.deepcopy(dict(result)),
+                    request=request,
+                )
+                record.completed.set()
+                self._cache[key] = record
+            else:
+                self._cache.move_to_end(key)
         while len(self._cache) > self._max_cached_results:
             for key, record in self._cache.items():
                 if record.completed.is_set():
                     self._cache.pop(key)
                     break
             else:
+                break
+
+    def _save_persisted_locked(self, workspace_ref: str) -> None:
+        path = self._idempotency_path(workspace_ref)
+        if path is None:
+            return
+        entries = []
+        for (caller_id, ref, request_id), record in self._cache.items():
+            if (
+                ref != workspace_ref
+                or not record.completed.is_set()
+                or record.result is None
+                or record.request is None
+            ):
+                continue
+            entries.append(
+                {
+                    "caller_id": caller_id,
+                    "request_id": request_id,
+                    "fingerprint": record.fingerprint,
+                    "request": asdict(record.request),
+                    "result": record.result,
+                }
+            )
+        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            # ponytail: no cross-process lock, last writer wins; add one if two servers share a workspace.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(
+                json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            temp.replace(path)
+        except (OSError, TypeError, ValueError):
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _evict_completed_results(self) -> set[str]:
+        evicted: set[str] = set()
+        while len(self._cache) > self._max_cached_results:
+            for key, record in self._cache.items():
+                if record.completed.is_set():
+                    self._cache.pop(key)
+                    evicted.add(key[1])
+                    break
+            else:
                 # Active reservations must keep their idempotency boundary.
-                return
+                break
+        return evicted
 
     @staticmethod
     def _normalize_result(result: Mapping[str, Any]) -> dict[str, Any]:

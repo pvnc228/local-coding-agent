@@ -530,13 +530,14 @@ def _handle_smoke(args: argparse.Namespace) -> int:
 
 def _handle_serve_mcp(args: argparse.Namespace) -> int:
     from ..mcp_server import build_server
-    from ..service import DelegationService
+    from ..service import DelegationService, default_idempotency_dir
 
     ws_path = str(Path(args.workspace).resolve())
     service = DelegationService(
         {args.workspace_ref: ws_path},
         default_profile=args.profile,
         endpoint=args.endpoint,
+        idempotency_dir=default_idempotency_dir(),
     )
     server = build_server(service, enable_tasks=args.enable_tasks)
     server.run(transport="stdio")

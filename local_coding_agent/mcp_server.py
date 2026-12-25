@@ -381,7 +381,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--enable-tasks", action="store_true", help="Mount the Tasks extension and apply_proposal")
     args = parser.parse_args(argv)
-    service = DelegationService({args.workspace_ref: args.workspace})
+    from .service import DelegationService, default_idempotency_dir
+    service = DelegationService(
+        {args.workspace_ref: args.workspace},
+        idempotency_dir=default_idempotency_dir(),
+    )
     build_server(service, enable_tasks=args.enable_tasks).run(transport="stdio")
     return 0
 

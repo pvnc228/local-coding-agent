@@ -247,6 +247,34 @@ class DelegationServiceTests(unittest.TestCase):
 
         self.assertEqual(model.calls, 3)
 
+    def test_persisted_idempotency_survives_restart_without_second_model_call(self):
+        with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as store_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+            first_model = FakeModel(self._candidate())
+            first_service = DelegationService(
+                {"fixture": workspace},
+                model_factory=lambda profile: first_model,
+                idempotency_dir=store_dir,
+            )
+            first = first_service.delegate("caller-a", self._request())
+
+            second_model = FakeModel(self._candidate())
+            second_service = DelegationService(
+                {"fixture": workspace},
+                model_factory=lambda profile: second_model,
+                idempotency_dir=store_dir,
+            )
+            replayed = second_service.delegate("caller-a", self._request())
+            conflict = second_service.delegate("caller-a", self._request(goal="different goal"))
+            preview = second_service.proposal_preview("caller-a", "fixture", "request-1")
+
+        self.assertEqual(first, replayed)
+        self.assertEqual(first_model.calls, 1)
+        self.assertEqual(second_model.calls, 0)
+        self.assertEqual(conflict["error"]["kind"], "idempotency_conflict")
+        self.assertEqual(preview["status"], "accepted")
+
     def test_preflight_budget_rejects_overwide_task_without_model_call(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)

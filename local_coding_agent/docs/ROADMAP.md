@@ -8,12 +8,12 @@ The goal is to make a local model a dependable coding subagent. A host should be
 - Repeating [Codex setup](MCP_INTEGRATION.md) preserves user settings in the server table. The CLI reports a failed preview or write and exits with an error.
 - When a large file exceeds the read budget, the controller selects a source excerpt using terms from the goal. It can include matching lines from elsewhere in the same allowed file. For a single-file task with repair enabled, the model sees a smaller tool menu after a focused read.
 - Repair feedback prioritizes C# compiler errors from allowed files, including Windows paths.
+- `serve-mcp` keeps completed delegation results per workspace in `~/.local_coding_agent/idempotency`. A client that reconnects and retries the same `request_id` gets the stored result; the model is not called again.
+- OpenAI-compatible `llama-server` receives valid follow-up tool-call messages: outgoing calls carry `id`, `type` and string arguments, including calls promoted from content JSON.
 
-## Next experiment
+## Pilot result
 
-On one existing C# task, a small model produced a patch that passed five checks on the third delegation. The host supplied two API examples and pointed to a neighboring implementation. The first two delegations ended on repeated file reads. This is one assisted result. It does not establish a success rate.
-
-Next, run five previously unused tasks with the same model, controller and budgets. Allow up to three delegations per task. Record first-attempt success, additional hints, elapsed time, rejected patches and incorrect acceptances. Check each accepted patch independently. Keep the [benchmark](BENCHMARK.md) results separate from these repository trials.
+Five single-file C# regression tasks in copies of SabberStone ran with Qwen2.5-Coder-7B on `llama-server` through an MCP host client, with the same controller and budgets and up to three delegations per task. First-attempt success was 0/5; 2/5 were resolved on the third delegation after host hints and code excerpts. All 13 rejected results carried empty patches. Both accepted patches passed independent rechecks in fresh copies; incorrect acceptances: 0. The 7B Q4 model did not carry 3 of 5 tasks; search for stronger candidate models or profiles before relying on this tier. Raw records stay local and separate from the [benchmark](BENCHMARK.md).
 
 ## Priorities after the pilot
 
