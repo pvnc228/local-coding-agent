@@ -2064,3 +2064,23 @@ class ContextOverflowTests(unittest.TestCase):
         second_messages = model.requests[1]["messages"]
         self.assertEqual(second_messages[-1]["tool_name"], "read_file")
         self.assertIn("VALUE = 42", second_messages[-1]["content"])
+
+
+def test_scratch_cache_rechecks_when_workspace_inputs_change(tmp_path):
+    target = tmp_path / "value.py"
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+    patch = "--- a/value.py\n+++ b/value.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    command = (
+        f'"{sys.executable}" -B -c "import pathlib, sys; '
+        "sys.exit(0 if pathlib.Path('value.py').read_text() == 'VALUE = 2\\n' else 1)\""
+    )
+    task = TaskEnvelope(id="cache", goal="change", files=("value.py",), checks=(command,))
+    controller = Controller(FakeModel([]), str(tmp_path))
+    controller._scratch_cache = {}
+    first = controller._verify_candidate(task, patch, None, [])
+    assert first.passed is True
+    target.write_text("VALUE = 3\n", encoding="utf-8")
+    audit = []
+    second = controller._verify_candidate(task, patch, None, audit)
+    assert second.passed is False
+    assert not any(event.get("event") == "scratch_duplicate_skipped" for event in audit)

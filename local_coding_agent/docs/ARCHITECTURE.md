@@ -81,7 +81,8 @@ received
 - When applying changes, allowlisted targeted checks are re-run post-apply; `applied: true` is only returned if all checks pass, otherwise changes are immediately rolled back.
 - Applying non-empty patches requires targeted checks. Proposal-only tasks without
   checks retain format/scope acceptance and explicitly return `verification.mode="none"`.
-- A rollback is only reported as clean when the recorded baseline digests are restored; otherwise the result carries `workspace_modified: true` and `workspace_state: "unknown"`.
+- A rollback is only reported as clean when the recorded baseline digests are restored; otherwise the result carries `workspace_modified: true`, `workspace_state: "unknown"` and `outcome: "unknown"`. Apply results distinguish `outcome` values `unchanged`, `applied`, `rolled_back`, and `unknown` across CLI, MCP and Desktop.
+- Proposal previews, confirmed MCP applies and the controller scratch-evidence cache are bound to the current inputs: a workspace snapshot of the declared files is recorded with the proposal, previews report `freshness: current | stale | unknown`, and changed inputs reject apply with `stale_workspace` instead of reusing prior evidence.
 - `audit`, `validation`, `verification`, selection, costs, and `applied` fields are controller-owned.
 - Test execution evidence belongs exclusively to the external process runner.
 - Duplicate identical tool calls immediately break the loop to prevent infinite execution.

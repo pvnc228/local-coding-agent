@@ -16,7 +16,7 @@ from typing import Any, Callable, Mapping
 
 from .atomizer import TaskBudget, preflight
 from .controller import Controller, ModelClient, mediated_apply
-from .controller._post_apply import apply_failure
+from .controller._post_apply import apply_failure, files_snapshot
 from .ollama_adapter import ModelProfile, build_client
 from .profiles import get_profile
 from .stats import append_stats, default_stats_path
@@ -89,6 +89,7 @@ class _CachedResult:
     completed: Event
     result: dict[str, Any] | None = None
     request: DelegationRequest | None = None
+    snapshot: dict[str, str | None] | None = None
 
 
 class DelegationService:
@@ -195,6 +196,8 @@ class DelegationService:
                 return copy.deepcopy(cached.result)
 
             result: dict[str, Any] | None = None
+            workspace = self._workspaces.get(request.workspace_ref)
+            snapshot = files_snapshot(workspace, request.task.files) if workspace is not None else None
             started_ns = time.monotonic_ns()
             try:
                 try:
@@ -220,6 +223,7 @@ class DelegationService:
                 )
                 with self._cache_lock:
                     cached.result = copy.deepcopy(normalized)
+                    cached.snapshot = snapshot
                     cached.completed.set()
                     evicted = self._evict_completed_results()
                     self._save_persisted_locked(request.workspace_ref)
@@ -371,7 +375,9 @@ class DelegationService:
         if workspace_lock is None:
             return apply_failure("unknown_workspace", "workspace_ref is not registered", audit)
         with workspace_lock:
-            return self._apply_to_workspace(request, proposal, workspace, patch, cancel_event, audit)
+            return self._apply_to_workspace(
+                request, proposal, workspace, patch, cancel_event, audit, snapshot=record.snapshot
+            )
 
     def _apply_to_workspace(
         self,
@@ -381,10 +387,15 @@ class DelegationService:
         patch: str,
         cancel_event: Event | None,
         audit: list[dict[str, Any]],
+        *,
+        snapshot: Mapping[str, str | None] | None = None,
     ) -> dict[str, Any]:
         """Delegate the mutation pipeline to the shared mediated-apply seam."""
 
-        result = mediated_apply(workspace, patch, request.task, cancel_event=cancel_event, audit=audit)
+        result = mediated_apply(
+            workspace, patch, request.task, cancel_event=cancel_event, audit=audit,
+            expected_snapshot=snapshot,
+        )
         if result.get("applied") is True:
             result["summary"] = proposal.get("summary", "")
             result["patch"] = patch
@@ -407,13 +418,23 @@ class DelegationService:
         if not record.completed.is_set() or record.result is None:
             return {"status": "working", "request_id": request_id}
         proposal = record.result
+        request = record.request
+        workspace = self._workspaces.get(request.workspace_ref)
+        current = files_snapshot(workspace, request.task.files) if workspace is not None else None
+        if record.snapshot is None or current is None:
+            freshness = "unknown"
+        else:
+            freshness = "current" if current == record.snapshot else "stale"
         return {
             "status": proposal.get("status"),
             "request_id": request_id,
             "workspace_ref": workspace_ref,
             "summary": proposal.get("summary", ""),
-            "files": list(record.request.task.files),
+            "files": list(request.task.files),
+            "checks": list(request.task.checks),
             "patch": proposal.get("patch", ""),
+            "snapshot": dict(record.snapshot) if record.snapshot is not None else current,
+            "freshness": freshness,
         }
 
     def _idempotency_path(self, workspace_ref: str) -> Path | None:
@@ -443,6 +464,12 @@ class DelegationService:
             request_id = entry.get("request_id")
             result = entry.get("result")
             request_mapping = entry.get("request")
+            snapshot = entry.get("snapshot")
+            if not isinstance(snapshot, Mapping) or not all(
+                isinstance(key, str) and (value is None or isinstance(value, str))
+                for key, value in snapshot.items()
+            ):
+                snapshot = None
             if (
                 not isinstance(caller_id, str)
                 or not caller_id.strip()
@@ -469,6 +496,7 @@ class DelegationService:
                     completed=Event(),
                     result=copy.deepcopy(dict(result)),
                     request=request,
+                    snapshot=dict(snapshot) if snapshot is not None else None,
                 )
                 record.completed.set()
                 self._cache[key] = record
@@ -502,6 +530,7 @@ class DelegationService:
                     "fingerprint": record.fingerprint,
                     "request": asdict(record.request),
                     "result": record.result,
+                    "snapshot": record.snapshot,
                 }
             )
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")

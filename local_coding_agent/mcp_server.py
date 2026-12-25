@@ -115,7 +115,10 @@ if BaseModel is not None:
             "status": preview.get("status"),
             "summary": preview.get("summary", ""),
             "files": preview.get("files", []),
+            "checks": preview.get("checks", []),
             "patch": preview.get("patch", ""),
+            "freshness": preview.get("freshness", "unknown"),
+            "snapshot": preview.get("snapshot"),
         }
         encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
@@ -130,6 +133,8 @@ if BaseModel is not None:
             raise ValueError("proposal preview identity does not match the apply request")
         if not isinstance(preview.get("files"), list):
             raise ValueError("proposal preview files are unavailable")
+        if not isinstance(preview.get("checks"), list):
+            raise ValueError("proposal preview checks are unavailable")
         if not isinstance(preview.get("patch"), str) or not preview["patch"].strip():
             raise ValueError("proposal preview does not contain a patch")
         return preview
@@ -163,6 +168,7 @@ if BaseModel is not None:
             f"workspace: {preview['workspace_ref']}\n"
             f"proposal_digest: {_proposal_digest(preview)}\n"
             f"status: {preview['status']}\n"
+            f"freshness: {preview.get('freshness', 'unknown')}\n"
             f"summary: {preview.get('summary', '')}\n"
             f"files: {files}\n"
             f"diff:\n{patch}"
@@ -338,6 +344,22 @@ def _register_apply_proposal(server, service: DelegationService, execution_gate:
                 }
             else:
                 if (
+                    confirmation.data.proposal_digest != expected_digest
+                    and preview.get("freshness") == "stale"
+                    and confirmation.data.proposal_id == request_id
+                    and confirmation.data.workspace_ref == workspace_ref
+                ):
+                    result = {
+                        "status": "failed",
+                        "error": {
+                            "kind": "stale_workspace",
+                            "message": "workspace inputs changed since the proposal was previewed",
+                        },
+                        "workspace_state": "original",
+                        "outcome": "unchanged",
+                        "applied": False,
+                    }
+                elif (
                     confirmation.data.proposal_id != request_id
                     or confirmation.data.workspace_ref != workspace_ref
                     or confirmation.data.proposal_digest != expected_digest

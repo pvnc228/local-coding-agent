@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlparse
 
 from ... import help_docs
 from ...controller import mediated_apply
+from ...controller._post_apply import baseline_restored, record_baseline, restore_baseline
 from ...doctor import remediate_environment
 from ...memory import ModelMemoryManager
 from ...model_scanner import discover_llama_server_binary, get_live_system_path
@@ -659,6 +660,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             session["workspace_state"] = response["workspace_state"]
         if "rolled_back" in response:
             session["rolled_back"] = response["rolled_back"]
+        if "outcome" in response:
+            session["outcome"] = response["outcome"]
         try:
             self.server_inst.save_session(session)
             response["persisted"] = True
@@ -2019,12 +2022,18 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         # verified rollback). Holding the lock across apply->checks->rollback
         # closes the race on last_applied_files.
         with self.server_inst.apply_lock:
+            changed_pre, _ = parse_unified_diff(patch_str)
+            baseline = record_baseline(workspace, changed_pre)
             result = mediated_apply(workspace, patch_str, task)
             applied = result.get("applied") is True
             checks_res = result.get("checks", [])
             rolled_back = bool(result.get("rolled_back"))
             # mediated_apply always reports the state; a missing value is treated as unknown, never guessed.
             workspace_state = result.get("workspace_state", "unknown")
+            outcome = result.get("outcome") or (
+                "applied" if applied else "rolled_back" if rolled_back else
+                "unknown" if workspace_state == "unknown" else "unchanged"
+            )
             risks = result.get("risks") or []
 
             payload: dict[str, Any] = {
@@ -2032,6 +2041,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 "checks": checks_res,
                 "rolled_back": rolled_back,
                 "workspace_state": workspace_state,
+                "outcome": outcome,
                 "risks": risks,
             }
             if applied:
@@ -2042,6 +2052,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 self.server_inst.last_applied_files = list(changed)
                 self.server_inst.last_applied_patch = patch_str
                 self.server_inst.last_applied_session_id = session_id
+                self.server_inst.last_applied_baseline = baseline
             else:
                 error = result.get("error")
                 error_msg = error.get("message", "apply rejected") if isinstance(error, dict) else str(error)
@@ -2064,6 +2075,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                     s["testResult"] = "PASSED"
                                     s["applied"] = True
                                     s["workspace_state"] = workspace_state
+                                    s["outcome"] = outcome
                                     s["risks"] = risks
                                     s["rolled_back"] = False
                                 else:
@@ -2071,6 +2083,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                     s["test_evidence"] = checks_res
                                     s["rolled_back"] = rolled_back
                                     s["workspace_state"] = workspace_state
+                                    s["outcome"] = outcome
                                     s["risks"] = risks
                                     if checks_res and any(not c.get("passed") for c in checks_res):
                                         s["status"] = "Failed"
@@ -2092,19 +2105,31 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             targets = list(self.server_inst.last_applied_files)
             patch = self.server_inst.last_applied_patch
             session_id = self.server_inst.last_applied_session_id
+            baseline = getattr(self.server_inst, "last_applied_baseline", None)
             if not targets or not patch:
-                self._send_json({"status": "rolled_back", "restored": []})
+                self._send_json({
+                    "status": "rolled_back",
+                    "restored": [],
+                    "outcome": "unchanged",
+                    "workspace_state": "original",
+                })
                 return
             # Scoped rollback via reverse-apply of the stored patch: handles both
             # modified (tracked) and newly-created (untracked) files uniformly,
             # unlike `git restore` which cannot remove untracked files. Restores
             # only the files this apply touched — never unrelated work.
             reverted, detail = apply_patch(workspace, patch, reverse=True)
+            if reverted and baseline is not None:
+                restore_baseline(workspace, baseline)
+                if not baseline_restored(workspace, baseline):
+                    reverted, detail = False, "rollback did not restore the recorded baseline"
             if not reverted:
                 self._send_json({
                     "status": "failed",
                     "error": f"Rollback failed: {detail}",
                     "restored": [],
+                    "outcome": "unknown",
+                    "workspace_state": "unknown",
                 })
                 return
             if session_id:
@@ -2116,6 +2141,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                 s["status"] = "Rolled back"
                                 s["evidence_verified"] = False
                                 s["applied"] = False
+                                s["rolled_back"] = True
+                                s["workspace_state"] = "original"
+                                s["outcome"] = "rolled_back"
                                 s["testResult"] = "NOT RUN"
                                 s["test_evidence"] = []
                                 self.server_inst._atomic_write_json(self.server_inst.sessions_file, sessions)
@@ -2125,8 +2153,15 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self.server_inst.last_applied_files = []
             self.server_inst.last_applied_patch = ""
             self.server_inst.last_applied_session_id = None
+            self.server_inst.last_applied_baseline = None
             # The client updates only the session named here, and only when files were restored.
-            self._send_json({"status": "rolled_back", "restored": targets, "session_id": session_id})
+            self._send_json({
+                "status": "rolled_back",
+                "restored": targets,
+                "session_id": session_id,
+                "outcome": "rolled_back",
+                "workspace_state": "original",
+            })
 
     def _handle_doctor_fix(self) -> None:
         try:

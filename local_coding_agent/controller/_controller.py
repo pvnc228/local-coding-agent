@@ -18,7 +18,7 @@ from ..task import TaskEnvelope
 from ..tool_call_parser import extract_tool_calls
 from ..validators import validate_candidate
 from ._constants import SYSTEM_CONTRACT, TOOL_DEFINITIONS, ModelClient
-from ._post_apply import run_post_apply_checks, mediated_apply
+from ._post_apply import files_snapshot, run_post_apply_checks, mediated_apply
 from ._scratch import verify_in_scratch, check_target_issues
 
 
@@ -1055,7 +1055,8 @@ class Controller:
         return result.get('audit', audit)
 
     def _verify_candidate(self, task, patch, cancel_event, audit):
-        key = (str(self.workspace_root), task.files, task.checks, patch.replace('\r\n', '\n').strip())
+        inputs = tuple(sorted(files_snapshot(self.workspace_root, task.files).items()))
+        key = (str(self.workspace_root), task.files, task.checks, inputs, patch.replace('\r\n', '\n').strip())
         if self._scratch_cache is not None and key in self._scratch_cache:
             audit.append({'event': 'scratch_duplicate_skipped'})
             return self._scratch_cache[key]

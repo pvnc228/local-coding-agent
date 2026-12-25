@@ -3357,3 +3357,71 @@ def test_theme_previews_are_redrawn_on_every_scheme_and_preset_change():
     # Leaving Custom clears every override.
     ember = out["darkEmber"]
     assert ember["light"] == ["ember", "light", {}] and ember["dark"] == ["ember", "dark", {}]
+
+
+def _desktop_git_repo(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=False)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=False)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"],
+        cwd=tmp_path,
+        check=False,
+    )
+
+
+_DESKTOP_PATCH = (
+    "diff --git a/a.py b/a.py\n"
+    "--- a/a.py\n"
+    "+++ b/a.py\n"
+    "@@ -1 +1 @@\n"
+    "-x = 1\n"
+    "+x = 2\n"
+)
+
+
+def test_desktop_apply_outcome_distinguishes_rolled_back_and_applied(tmp_path):
+    _desktop_git_repo(tmp_path)
+    with DesktopServer(workspace=tmp_path) as server:
+        failed = _post_json(server, "/api/apply", {
+            "patch": _DESKTOP_PATCH, "files": ["a.py"], "checks": [FAIL_CHECK],
+        })
+        applied = _post_json(server, "/api/apply", {
+            "patch": _DESKTOP_PATCH, "files": ["a.py"], "checks": [PASS_CHECK],
+        })
+    assert failed["status"] == "rejected"
+    assert failed["outcome"] == "rolled_back"
+    assert failed["workspace_state"] == "original"
+    assert applied["status"] == "applied"
+    assert applied["outcome"] == "applied"
+
+
+def test_desktop_rollback_verifies_recorded_baseline(tmp_path, monkeypatch):
+    import local_coding_agent.desktop.server._handlers as headers
+
+    _desktop_git_repo(tmp_path)
+    with DesktopServer(workspace=tmp_path) as server:
+        assert _post_json(server, "/api/apply", {
+            "patch": _DESKTOP_PATCH, "files": ["a.py"], "checks": [PASS_CHECK],
+        })["outcome"] == "applied"
+        # Reverse-apply claims success but leaves the file modified.
+        monkeypatch.setattr(headers, "apply_patch", lambda ws, p, reverse=False: (True, ""))
+        data = _post_json(server, "/api/rollback", {})
+        assert data["status"] == "failed"
+        assert data["outcome"] == "unknown"
+        assert data["workspace_state"] == "unknown"
+        assert server.last_applied_files == ["a.py"]
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+
+
+def test_desktop_rollback_success_reports_verified_rollback(tmp_path):
+    _desktop_git_repo(tmp_path)
+    with DesktopServer(workspace=tmp_path) as server:
+        assert _post_json(server, "/api/apply", {
+            "patch": _DESKTOP_PATCH, "files": ["a.py"], "checks": [PASS_CHECK],
+        })["status"] == "applied"
+        data = _post_json(server, "/api/rollback", {})
+    assert data["status"] == "rolled_back"
+    assert data["outcome"] == "rolled_back"
+    assert data["workspace_state"] == "original"
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"

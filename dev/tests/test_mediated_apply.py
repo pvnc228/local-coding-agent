@@ -89,6 +89,7 @@ def test_applies_when_checks_pass(tmp_path):
     result = mediated_apply(tmp_path, patch, _task(("a.py",), (PASS_CHECK,)))
 
     assert result.get("applied") is True
+    assert result["outcome"] == "applied"
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "VALUE = 2\n"
     observed = result["checks"][0]
     assert observed["command"] == PASS_CHECK
@@ -139,8 +140,44 @@ def test_detects_unverified_rollback(tmp_path):
 
     assert result["workspace_modified"] is True
     assert result["workspace_state"] == "unknown"
+    assert result["outcome"] == "unknown"
     assert any(risk["kind"] == "rollback_failed" for risk in result["risks"])
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+
+def test_reports_distinct_outcomes_for_refusal_and_rollback(tmp_path):
+    (tmp_path / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git_repo(tmp_path)
+    patch = _modify_patch("a.py", "VALUE = 1", "VALUE = 2")
+
+    refused = mediated_apply(tmp_path, patch, _task(("a.py",), ()))
+    rolled_back = mediated_apply(tmp_path, patch, _task(("a.py",), (FAIL_CHECK,)))
+
+    assert refused["outcome"] == "unchanged"
+    assert rolled_back["status"] == "rejected"
+    assert rolled_back["outcome"] == "rolled_back"
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_rejects_changed_inputs_even_when_patch_still_applies(tmp_path):
+    from local_coding_agent.controller._post_apply import files_snapshot
+
+    (tmp_path / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "support.py").write_text("FLAG = 0\n", encoding="utf-8")
+    _git_repo(tmp_path)
+    patch = _modify_patch("a.py", "VALUE = 1", "VALUE = 2")
+    snapshot = files_snapshot(tmp_path, ("a.py", "support.py"))
+    (tmp_path / "support.py").write_text("FLAG = 1\n", encoding="utf-8")
+
+    result = mediated_apply(
+        tmp_path, patch, _task(("a.py", "support.py"), (PASS_CHECK,)), expected_snapshot=snapshot
+    )
+
+    assert result["status"] == "failed"
+    assert result["error"]["kind"] == "stale_workspace"
+    assert "support.py" in result["error"]["message"]
+    assert result["outcome"] == "unchanged"
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_restored_check_reports_line_ending_drift_without_writing(tmp_path):

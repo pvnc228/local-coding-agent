@@ -541,6 +541,67 @@ class DelegationServiceApplyTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"]["kind"], "proposal_not_accepted")
 
+    def test_preview_freshness_tracks_workspace_inputs_and_apply_rejects_stale(self):
+        import sys
+
+        command = f'"{sys.executable}" -B -c "pass"'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "value.py"
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            model = SequenceModel(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"function": {"name": "run_tests", "arguments": {"command": command}}}
+                            ],
+                        }
+                    },
+                    self._candidate(
+                        checks=[{"command": command, "passed": True, "evidence": "exit_code=0; passed=True"}]
+                    ),
+                ]
+            )
+            service = DelegationService({"fixture": workspace}, model_factory=lambda profile: model)
+            service.delegate("caller-a", self._request(checks=(command,)))
+            fresh = service.proposal_preview("caller-a", "fixture", "request-1")
+            target.write_text("VALUE = 1\n# host edit\n", encoding="utf-8")
+            stale = service.proposal_preview("caller-a", "fixture", "request-1")
+            result = service.apply("caller-a", "fixture", "request-1")
+            content = target.read_text(encoding="utf-8")
+
+        self.assertEqual(fresh["freshness"], "current")
+        self.assertEqual(fresh["checks"], [command])
+        self.assertEqual(stale["freshness"], "stale")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["kind"], "stale_workspace")
+        self.assertEqual(result["outcome"], "unchanged")
+        self.assertEqual(content, "VALUE = 1\n# host edit\n")
+
+    def test_persisted_idempotency_keeps_snapshot_freshness(self):
+        with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as store_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "value.py"
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            first_service = DelegationService(
+                {"fixture": workspace},
+                model_factory=lambda profile: FakeModel(self._candidate()),
+                idempotency_dir=store_dir,
+            )
+            first_service.delegate("caller-a", self._request())
+
+            target.write_text("VALUE = 1\n# changed\n", encoding="utf-8")
+            second_service = DelegationService(
+                {"fixture": workspace},
+                model_factory=lambda profile: FakeModel(self._candidate()),
+                idempotency_dir=store_dir,
+            )
+            preview = second_service.proposal_preview("caller-a", "fixture", "request-1")
+
+        self.assertEqual(preview["freshness"], "stale")
+
     def test_apply_serializes_mutation_pipeline_per_workspace(self):
         import sys
 

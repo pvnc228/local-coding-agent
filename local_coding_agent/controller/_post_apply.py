@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 from threading import Event
 
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
 from ..semantic_linter import lint_patch_in_memory
@@ -74,6 +74,7 @@ def apply_failure(
         "status": "failed",
         "error": {"kind": kind, "message": message},
         "workspace_state": workspace_state,
+        "outcome": "unknown" if workspace_state == "unknown" else "unchanged",
         "audit": [*audit, {"event": "apply_rejected", "kind": kind}],
     }
 
@@ -85,6 +86,24 @@ def _file_digest(path: Path) -> str | None:
         return None
     except OSError:
         return "unreadable"
+
+
+def files_snapshot(workspace: str | Path, names: Iterable[str]) -> dict[str, str | None]:
+    """Content digests of the declared inputs; missing/unreadable stay explicit."""
+    root = Path(workspace)
+    return {name: _file_digest(root / name) for name in sorted(set(names))}
+
+
+def record_baseline(workspace: Path, names: Iterable[str]) -> dict[str, tuple[str | None, bytes | None]]:
+    return _baseline(workspace, tuple(names))
+
+
+def restore_baseline(workspace: Path, baseline: Mapping[str, tuple[str | None, bytes | None]]) -> None:
+    _restore_line_endings(workspace, dict(baseline))
+
+
+def baseline_restored(workspace: Path, baseline: Mapping[str, tuple[str | None, bytes | None]]) -> bool:
+    return _restored(workspace, dict(baseline))
 
 
 def _baseline(workspace: Path, changed: tuple[str, ...]) -> dict[str, tuple[str | None, bytes | None]]:
@@ -126,6 +145,7 @@ def mediated_apply(
     *,
     cancel_event: Event | None = None,
     audit: list[dict[str, Any]] | None = None,
+    expected_snapshot: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Apply a reviewed patch under the full verification gate.
 
@@ -158,6 +178,18 @@ def mediated_apply(
             f"patch touches files outside the declared scope: {', '.join(outside)}",
             audit,
         )
+
+    if expected_snapshot is not None:
+        current = files_snapshot(workspace, expected_snapshot)
+        if current != dict(expected_snapshot):
+            changed_inputs = sorted(
+                name for name in expected_snapshot if current.get(name) != expected_snapshot[name]
+            )
+            return apply_failure(
+                "stale_workspace",
+                f"workspace inputs changed since the proposal was verified: {', '.join(changed_inputs)}",
+                audit,
+            )
 
     try:
         applies, detail = check_patch_applies(workspace, patch)
@@ -221,6 +253,7 @@ def mediated_apply(
         if post_checks_passed:
             result["applied"] = True
             result["workspace_state"] = "original"
+            result["outcome"] = "applied"
             audit.append({"event": "post_apply_checks_passed"})
             return result
         result["status"] = "rejected"
@@ -247,12 +280,14 @@ def mediated_apply(
     if rollback_ok:
         result["rolled_back"] = True
         result["workspace_state"] = "original"
+        result["outcome"] = "rolled_back"
         audit.append({"event": "patch_rolled_back"})
         return result
 
     result["rolled_back"] = False
     result["workspace_modified"] = True
     result["workspace_state"] = "unknown"
+    result["outcome"] = "unknown"
     add_risk(result, "rollback_failed", f"patch rollback failed: {rollback_detail}")
     audit.append({"event": "rollback_failed", "detail": rollback_detail})
     return result

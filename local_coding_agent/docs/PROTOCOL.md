@@ -164,12 +164,15 @@ Local models only propose changes via `propose_patch`; they cannot write directl
 
 1. The request must declare a file scope and at least one targeted check; a patch with no check is refused with `error.kind == "apply_requires_checks"` (no evidence, no apply).
 2. The patch must parse as a unified diff and touch only the declared files, otherwise `error.kind == "patch_outside_scope"`.
-3. The controller validates applicability via `git apply --check` and runs the semantic linter in memory before touching the workspace (`stale_workspace` / `semantic_lint_failed`).
-4. The baseline digest (SHA-256) of every file the patch changes is recorded, then the patch is applied.
-5. All allowlisted targeted checks are re-executed against the modified workspace.
-6. If all checks pass, the result receives `"applied": true`.
-7. If any check fails, the patch is automatically rolled back, and the status is set to `"rejected"` with risk kind `post_apply_check_failed`.
-8. The rollback is verified against the recorded baseline. If the workspace does not match it, the result reports `workspace_modified: true`, `workspace_state: "unknown"` and risk kind `rollback_failed` instead of claiming a clean restore.
+3. For a stored MCP/service proposal, the workspace snapshot of the declared files recorded when the proposal was delegated is compared with the current files. Any change makes the proposal stale: preview reports `freshness: "current" | "stale" | "unknown"` and apply refuses with `error.kind == "stale_workspace"` without writing.
+4. The controller validates applicability via `git apply --check` and runs the semantic linter in memory before touching the workspace (`stale_workspace` / `semantic_lint_failed`).
+5. The baseline digest (SHA-256) of every file the patch changes is recorded, then the patch is applied.
+6. All allowlisted targeted checks are re-executed against the modified workspace.
+7. If all checks pass, the result receives `"applied": true` and `outcome: "applied"`.
+8. If any check fails, the patch is automatically rolled back, the status is set to `"rejected"` with risk kind `post_apply_check_failed`, and `outcome` is `"rolled_back"` only when the baseline digests are actually restored.
+9. Every apply result carries `outcome`: `"unchanged"` (refused before any write), `"applied"`, `"rolled_back"` (verified restore), or `"unknown"` (workspace state cannot be confirmed; also `workspace_state: "unknown"`, `workspace_modified: true` on rollback failure, and risk kind `rollback_failed`). `workspace_state` keeps its legacy `"original" | "unknown"` values for existing clients.
+10. The MCP preview digest binds the proposal to its files, checks, patch, and current workspace snapshot/freshness; if the workspace becomes stale before confirmation completes, `apply_proposal` returns `stale_workspace` instead of mutating.
+11. The Desktop rollback path verifies the recorded baseline of the files it applied and reports `outcome: "rolled_back"` only after the digests match; otherwise it reports `"unknown"` and keeps the rollback target for retry.
 
 ---
 

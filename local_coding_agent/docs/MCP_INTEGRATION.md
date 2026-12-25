@@ -48,7 +48,7 @@ Explicitly applies an accepted proposal to the local disk workspace.
 - `workspace_ref` (*string*, optional): Registered workspace alias (default: `"workspace"`).
 
 **Safety & Verification:**
-- Requires user/client elicitation confirmation with SHA-256 preview digest.
+- Requires user/client elicitation confirmation with SHA-256 preview digest covering the patch, checks and current workspace snapshot/freshness (`current`/`stale`/`unknown`). Stale inputs refuse with `stale_workspace` without writing.
 - Automatically executes pre-apply applicability validation (`git apply --check`).
 - Re-runs all allowlisted `task.checks` against the modified workspace.
 - **Rollback Guarantee**: Automatically reverts changes if post-apply checks fail.

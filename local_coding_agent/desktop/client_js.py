@@ -1453,6 +1453,7 @@ DESKTOP_CLIENT_JS = r"""
           activeSession.test_evidence = data.checks || [];
           activeSession.testResult = 'PASSED';
           activeSession.workspace_state = data.workspace_state || 'original';
+          activeSession.outcome = data.outcome || 'applied';
           activeSession.risks = data.risks || [];
           updateChatControls(activeSession);
           renderSessions(activeSessionFilter);
@@ -1463,6 +1464,7 @@ DESKTOP_CLIENT_JS = r"""
           activeSession.applied = false;
           activeSession.rolled_back = Boolean(data.rolled_back);
           activeSession.workspace_state = data.workspace_state || 'unknown';
+          activeSession.outcome = data.outcome || 'unknown';
           activeSession.risks = data.risks || [];
           activeSession.checks = checks;
           activeSession.test_evidence = data.checks || [];
@@ -1516,6 +1518,9 @@ DESKTOP_CLIENT_JS = r"""
             target.status = 'Rolled back';
             target.applied = false;
             target.evidence_verified = false;
+            target.rolled_back = true;
+            target.workspace_state = 'original';
+            target.outcome = 'rolled_back';
             target.testResult = 'NOT RUN';
             target.test_evidence = [];
             renderSessions(activeSessionFilter);
