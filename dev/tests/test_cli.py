@@ -899,19 +899,33 @@ class CliTests(unittest.TestCase):
 
     def test_chat_backend_error_uses_shared_classification(self):
         from local_coding_agent.cli import handle_subcommand
-        from local_coding_agent.ollama_adapter import OllamaError
+        from local_coding_agent.ollama_adapter import OllamaError, classify_diagnostic_error
 
-        fake_client = mock.Mock()
-        fake_client.chat.side_effect = OllamaError("connection refused", kind="transport")
-        buf = io.StringIO()
-        with mock.patch("local_coding_agent.cli._handlers2.build_client", return_value=fake_client), \
-             mock.patch("local_coding_agent.cli._handlers2.get_profile", return_value=mock.Mock()), \
-             contextlib.redirect_stdout(buf):
-            code = handle_subcommand(build_parser().parse_args(["chat", "hello", "--mode", "chat", "--json"]))
-        self.assertEqual(code, 2)
-        payload = json.loads(buf.getvalue())
-        self.assertEqual(payload["error"]["kind"], "backend_offline")
-        self.assertIn("offline", payload["error"]["hint"].lower())
+        cases = [
+            (OllamaError("connection refused", kind="transport"), "backend_offline", "offline"),
+            (OllamaError("request timed out", kind="timeout"), "backend_timeout", "respond"),
+            (OllamaError("bad json", kind="invalid_json"), "protocol_error", "invalid or incomplete"),
+            (OllamaError("wrong route", kind="http", status_code=404), "endpoint_mismatch", "endpoint does not match"),
+        ]
+        for error, expected_kind, hint_fragment in cases:
+            with self.subTest(kind=expected_kind):
+                fake_client = mock.Mock()
+                fake_client.chat.side_effect = error
+                buf = io.StringIO()
+                with mock.patch("local_coding_agent.cli._handlers2.build_client", return_value=fake_client), \
+                     mock.patch("local_coding_agent.cli._handlers2.get_profile", return_value=mock.Mock()), \
+                     contextlib.redirect_stdout(buf):
+                    code = handle_subcommand(
+                        build_parser().parse_args(["chat", "hello", "--mode", "chat", "--json"])
+                    )
+                self.assertEqual(code, 2)
+                payload = json.loads(buf.getvalue())
+                diagnosis = classify_diagnostic_error(error)
+                self.assertEqual(payload["error"]["kind"], expected_kind)
+                self.assertEqual(payload["error"]["kind"], diagnosis["kind"])
+                self.assertEqual(payload["error"]["stage"], diagnosis["stage"])
+                self.assertEqual(payload["error"]["hint"], diagnosis["hint"])
+                self.assertIn(hint_fragment, payload["error"]["hint"].lower())
 
 
     def test_cli_delegate_and_apply_test_edit_flags(self):
@@ -1066,6 +1080,136 @@ class CliTests(unittest.TestCase):
             self.assertTrue(allowed["test_edits"])
             self.assertEqual(allowed["test_files"], ["tests/test_a.py"])
             self.assertIn("assert 1 == 1", test_file.read_text(encoding="utf-8"))
+
+    def test_cli_delegate_forwards_forced_final_schema_through_quality_wrapper(self):
+        import sys
+
+        from local_coding_agent.cli import handle_subcommand
+        from local_coding_agent.controller import Controller as RealController
+
+        class StructuredModel:
+            def __init__(self):
+                self.responses = [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": {"path": "allowed.py"},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "status": "candidate",
+                                    "summary": "done",
+                                    "patch": "",
+                                    "checks": [],
+                                    "risks": [],
+                                }
+                            ),
+                        }
+                    },
+                ]
+                self.response_formats = []
+
+            def chat(self, messages, *, tools=None, response_format=None):
+                self.response_formats.append(response_format)
+                return self.responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ws = Path(temp_dir)
+            (ws / "allowed.py").write_text("x" * 500, encoding="utf-8")
+            model = StructuredModel()
+            task_payload = {
+                "id": "cli-schema",
+                "goal": "read the file",
+                "files": ["allowed.py"],
+            }
+
+            def controller_factory(client, workspace, **kwargs):
+                return RealController(client, workspace, max_context_bytes=2000, **kwargs)
+
+            buf = io.StringIO()
+            with mock.patch("local_coding_agent.cli._handlers.build_client", return_value=model), \
+                 mock.patch("local_coding_agent.cli._handlers.Controller", side_effect=controller_factory), \
+                 mock.patch("local_coding_agent.cli._handlers.append_stats"), \
+                 mock.patch("local_coding_agent.cli._handlers._persist_proposal"), \
+                 contextlib.redirect_stdout(buf):
+                code = handle_subcommand(
+                    build_parser().parse_args(
+                        [
+                            "delegate", "--task", json.dumps(task_payload), "--workspace", str(ws),
+                            "--json",
+                        ]
+                    )
+                )
+            payload = json.loads(buf.getvalue())
+        assert code == 0
+        assert payload["status"] == "accepted", payload
+        assert payload["model_calls"] == 2
+        assert len(model.response_formats) == 2
+        assert model.response_formats[0] is None
+        schema = model.response_formats[1]
+        assert schema["type"] == "json_schema"
+        assert schema["json_schema"]["name"] == "final_result"
+
+    def test_cli_apply_rejects_explicit_check_target_without_running_it(self):
+        import sys
+
+        from local_coding_agent.cli import handle_subcommand
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ws = Path(temp_dir)
+            runner = ws / "value.py"
+            runner.write_text(
+                "from pathlib import Path\n"
+                "Path('run.marker').write_text('ran', encoding='utf-8')\n"
+                "VALUE = 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"],
+                cwd=ws,
+                check=True,
+                capture_output=True,
+            )
+            patch_file = ws / "change.patch"
+            patch_file.write_text(
+                "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+                "@@ -1,3 +1,3 @@\n"
+                " from pathlib import Path\n"
+                " Path('run.marker').write_text('ran', encoding='utf-8')\n"
+                "-VALUE = 1\n"
+                "+VALUE = 2\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = handle_subcommand(
+                    build_parser().parse_args(
+                        [
+                            "apply", "--patch-file", str(patch_file), "--workspace", str(ws),
+                            "--file", "value.py", "--check", f'"{sys.executable}" value.py', "--json",
+                        ]
+                    )
+                )
+            result = json.loads(buf.getvalue())
+            assert code == 1
+            assert result["status"] == "failed"
+            assert result["error"]["kind"] == "check_target_not_allowed"
+            assert "VALUE = 1" in runner.read_text(encoding="utf-8")
+            assert not (ws / "run.marker").exists()
+            assert result.get("applied") is not True
 
     def test_handle_apply_redacts_output_and_reports_fields(self):
         from local_coding_agent.cli import handle_subcommand

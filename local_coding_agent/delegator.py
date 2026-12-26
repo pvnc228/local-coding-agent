@@ -29,6 +29,7 @@ from .redaction import redact_data
 from .semantic_linter import lint_patch_in_memory
 from .service import DelegationRequest
 from .task import TaskEnvelope
+from .test_policy import annotate_test_edits
 from .validators import apply_patch, parse_unified_diff, validate_candidate
 
 
@@ -341,6 +342,8 @@ def _quality_result(
         "verification": dict(verification or {"mode": "none", "rounds": 0}),
         "audit": audit if audit is not None else [],
     }
+    changed = parse_unified_diff(patch)[0] if isinstance(patch, str) and patch.strip() else ()
+    annotate_test_edits(result, task, changed)
     if error is not None:
         result["error"] = dict(error)
     return result

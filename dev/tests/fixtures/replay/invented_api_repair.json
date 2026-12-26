@@ -1,38 +1,38 @@
 {
   "name": "invented_api_repair",
-  "description": "An invented Power.Taunt field fails the scratch check with CS0117; the repaired candidate uses only existing APIs and passes.",
-  "source": "cleaned from C106 five-card invented API failures (Power.Taunt/Battlecry, choices[0], Zone.BACKLINE)",
+  "description": "A synthetic Python check script emits a compiler-style CS0117 diagnostic for an invented property on Item; the repaired candidate uses only the declared property and passes. The script does not compile C#.",
+  "source": "synthetic fixture",
   "tags": ["invented_api", "csharp", "repair", "scratch"],
   "task": {
     "id": "replay-invented-api",
-    "goal": "Implement the card effect in src/Card.cs.",
-    "files": ["src/Card.cs"],
-    "checks": ["{python} check_card.py"]
+    "goal": "Configure the item in src/widget.cs.",
+    "files": ["src/widget.cs"],
+    "checks": ["{python} check_widget.py"]
   },
   "controller": {"max_turns": 4, "max_retries": 1, "max_repair_rounds": 2},
   "workspace": {
-    "src/Card.cs": [
-      "public static class Card",
+    "src/widget.cs": [
+      "public class Widget",
       "{",
-      "    public static void Register()",
+      "    public void Configure()",
       "    {",
-      "        cards[\"DEMO_001\"] = new CardDef();",
+      "        var item = new Item();",
       "    }",
       "}"
     ],
-    "check_card.py": [
+    "check_widget.py": [
       "from pathlib import Path",
       "import sys",
       "",
-      "text = Path(\"src/Card.cs\").read_text(encoding=\"utf-8\")",
-      "if \"Taunt\" in text:",
-      "    print(\"src/Card.cs(5,9): error CS0117: 'Power' does not contain a definition for 'Taunt'\")",
+      "text = Path(\"src/widget.cs\").read_text(encoding=\"utf-8\")",
+      "if \"Color\" in text:",
+      "    print(\"src/widget.cs(5,9): error CS0117: 'Item' does not contain a definition for 'Color'\")",
       "    sys.exit(1)",
-      "if text.count(\"(\") != text.count(\")\"):",
-      "    print(\"src/Card.cs(7,13): error CS1026: ) expected\")",
+      "if text.count(\"{\") != text.count(\"}\") or text.count(\"(\") != text.count(\")\"):",
+      "    print(\"src/widget.cs(5,9): error CS1026: ) expected\")",
       "    sys.exit(1)",
-      "if \"new CardDef(new Power\" not in text:",
-      "    print(\"src/Card.cs(5,9): error CS1003: Syntax error, ',' expected\")",
+      "if \"new Item\" not in text:",
+      "    print(\"src/widget.cs(5,9): error CS1003: Syntax error, 'new Item' expected\")",
       "    sys.exit(1)",
       "sys.exit(0)"
     ]
@@ -43,12 +43,12 @@
         "role": "assistant",
         "content_json": {
           "status": "candidate",
-          "summary": "Add the card with Taunt on Power.",
+          "summary": "Set the color on the new item.",
           "edits": [
             {
-              "file": "src/Card.cs",
-              "search": "        cards[\"DEMO_001\"] = new CardDef();",
-              "replace": "        cards[\"DEMO_001\"] = new CardDef(new Power\n        {\n            Taunt = true,\n            PowerTask = new CustomTask((g, c, s, t, st) =>\n            {\n                Effect();\n            })\n        });"
+              "file": "src/widget.cs",
+              "search": "        var item = new Item();",
+              "replace": "        var item = new Item\n        {\n            Color = \"red\",\n            Size = 3\n        };"
             }
           ],
           "checks": [],
@@ -61,12 +61,12 @@
         "role": "assistant",
         "content_json": {
           "status": "candidate",
-          "summary": "Use only existing Power fields.",
+          "summary": "Use only the declared property.",
           "edits": [
             {
-              "file": "src/Card.cs",
-              "search": "        cards[\"DEMO_001\"] = new CardDef();",
-              "replace": "        cards[\"DEMO_001\"] = new CardDef(new Power\n        {\n            PowerTask = new CustomTask((g, c, s, t, st) =>\n            {\n                Effect();\n            })\n        });"
+              "file": "src/widget.cs",
+              "search": "        var item = new Item();",
+              "replace": "        var item = new Item\n        {\n            Name = \"sample\"\n        };"
             }
           ],
           "checks": [],
@@ -78,9 +78,17 @@
   "expected": {
     "status": "accepted",
     "model_calls": 2,
+    "patch_equals": "diff --git a/src/widget.cs b/src/widget.cs\n--- a/src/widget.cs\n+++ b/src/widget.cs\n@@ -5,1 +5,4 @@\n-        var item = new Item();\n+        var item = new Item\n+        {\n+            Name = \"sample\"\n+        };\n",
+    "patch_absent": "Color",
+    "changed_files": ["src/widget.cs"],
+    "validation_valid": true,
     "checks_passed": true,
     "audit_events_include": ["post_apply_check", "repair_feedback"],
     "audit_counts": {"post_apply_check": 2, "repair_feedback": 1},
-    "messages_include": ["CS0117"]
+    "scratch_runs": 2,
+    "executor_calls": {},
+    "turn_messages": [
+      {"turn": 2, "role": "user", "contains": ["TEST_CHECK_FAILED", "CS0117", "Color"]}
+    ]
   }
 }

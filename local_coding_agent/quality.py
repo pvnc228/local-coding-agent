@@ -6,7 +6,7 @@ from threading import Condition, Event, Thread
 from typing import Any, Callable
 
 from .controller import Controller
-from .controller._scratch import verify_in_scratch
+from .controller._scratch import verify_in_scratch, workspace_fingerprint
 from .task import TaskEnvelope
 
 
@@ -26,18 +26,29 @@ class _CallBudget:
         budget = self
 
         class BudgetModel:
-            def chat(self, messages, *, tools=None):
+            def __init__(self):
+                self.profile = getattr(model, "profile", None)
+                self.__wrapped__ = model
+
+            def chat(self, messages, *, tools=None, **kwargs):
                 with budget.condition:
                     if budget.calls >= budget.limit:
                         raise ModelCallBudgetExceeded('max_model_calls exhausted')
                     budget.calls += 1
                     budget.active += 1
                 try:
-                    response = model.chat(messages, tools=tools)
+                    response = model.chat(messages, tools=tools, **kwargs)
                     tokens = response.get('eval_count') if isinstance(response, dict) else None
                     with budget.condition:
                         budget.tokens = budget.tokens + tokens if budget.tokens is not None and type(tokens) is int else None
                     return response
+                except TypeError as error:
+                    if kwargs and 'response_format' in str(error):
+                        # Old clients without response_format fall back inside
+                        # Controller._call_model; the retry is the same model call.
+                        with budget.condition:
+                            budget.calls -= 1
+                    raise
                 finally:
                     with budget.condition:
                         budget.active -= 1
@@ -101,17 +112,21 @@ def run_quality(task: TaskEnvelope, controller_factory: Callable[[int], Controll
                 continue
             normalized = (result.get('patch') or '').replace('\r\n', '\n').strip()
             if samples > 1 and task.checks:
-                if normalized in checked:
+                fingerprint = workspace_fingerprint(controller.workspace_root)
+                cache_key = ((result.get('patch') or ''), fingerprint) if fingerprint is not None else None
+                if cache_key is not None and cache_key in checked:
                     duplicates += 1
-                    verdict = checked[normalized]
+                    verdict = checked[cache_key]
                 elif result.get('verification', {}).get('mode') == 'scratch':
                     verdict = all(check.get('passed') is True for check in result.get('checks', [])) and bool(result.get('checks'))
-                    checked[normalized] = verdict
+                    if cache_key is not None:
+                        checked[cache_key] = verdict
                 else:
                     observed = verify_in_scratch(controller.workspace_root, result.get('patch') or '', task,
                                                  cancel_event=controller.cancel_event, audit=result.setdefault('audit', []))
                     verdict = observed.passed
-                    checked[normalized] = verdict
+                    if cache_key is not None:
+                        checked[cache_key] = verdict
                     result['checks'] = observed.checks
                     result['verification'] = {'mode': 'scratch' if observed.state in ('passed', 'failed') else 'none', 'rounds': 1}
                 if not verdict:

@@ -1,7 +1,7 @@
 {
   "name": "repeated_propose_patch_valid_cached",
-  "description": "A repeated propose_patch after a valid patch returns the cached patch and does not execute tool twice; final JSON reuses the patch.",
-  "source": "synthetic canonical replay of repeated propose_patch with a valid edit",
+  "description": "A repeated propose_patch after a valid patch returns the cached full patch without executing the tool twice; final JSON reuses the patch.",
+  "source": "synthetic fixture",
   "tags": ["repeated_propose_patch", "cached_result"],
   "task": {
     "id": "replay-repeated-patch-valid",
@@ -56,10 +56,17 @@
   "expected": {
     "status": "accepted",
     "model_calls": 3,
+    "patch_equals": "diff --git a/src/value.py b/src/value.py\n--- a/src/value.py\n+++ b/src/value.py\n@@ -1,1 +1,1 @@\n-VALUE = 1\n+VALUE = 2\n",
+    "changed_files": ["src/value.py"],
     "validation_valid": true,
-    "patch_contains": "+VALUE = 2",
-    "audit_events_include": ["tool_call_skipped_duplicate"],
-    "audit_counts": {"tool_call": 1, "tool_call_skipped_duplicate": 1},
-    "messages_include": ["already executed with valid patch"]
+    "audit_events_include": ["tool_call_skipped_duplicate", "patch_reused_from_tool_proposal"],
+    "audit_events_absent": ["tool_call_repeat_instruction"],
+    "audit_counts": {"tool_call": 1, "tool_call_skipped_duplicate": 1, "tool_result": 2},
+    "scratch_runs": 0,
+    "executor_calls": {"propose_patch": 1},
+    "propose_patch_payloads_match_patch": true,
+    "turn_messages": [
+      {"turn": 3, "role": "tool", "tool_name": "propose_patch", "contains": ["already executed with valid patch"]}
+    ]
   }
 }

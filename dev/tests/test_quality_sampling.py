@@ -82,6 +82,65 @@ def test_budget_exhaustion_inside_repair_has_distinct_error(tmp_path):
     assert result['budget_exhausted'] is True
 
 
+def test_run_quality_rechecks_when_workspace_inputs_change_between_samples(tmp_path):
+    import sys
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    counter = tmp_path / "runner_calls.txt"
+    (workspace / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    helper = workspace / "helper.py"
+    helper.write_text("EXPECTED = 3\n", encoding="utf-8")
+    (workspace / "check_runner.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        f"with Path({counter.as_posix()!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('x')\n"
+        "import helper\n"
+        "text = Path('a.py').read_text(encoding='utf-8')\n"
+        "sys.exit(0 if text == 'VALUE = 2\\n' and helper.EXPECTED == 2 else 1)\n",
+        encoding="utf-8",
+    )
+    task = TaskEnvelope(
+        id="quality-cache",
+        goal="fix",
+        files=("a.py",),
+        checks=(f'"{sys.executable}" check_runner.py',),
+    )
+    calls = []
+
+    class Model:
+        def chat(self, messages, *, tools=None, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                helper.write_text("EXPECTED = 2\n", encoding="utf-8")
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "summary": "fix",
+                            "patch": "",
+                            "checks": [],
+                            "risks": [],
+                            "edits": [{"file": "a.py", "search": "VALUE = 1\n", "replace": "VALUE = 2\n"}],
+                        }
+                    ),
+                }
+            }
+
+    result = run_quality(
+        task,
+        lambda index: Controller(Model(), workspace, max_turns=1, max_repair_rounds=0),
+        samples=2,
+    )
+    assert result["status"] == "accepted", result
+    assert len(calls) == 2
+    assert len(counter.read_text(encoding="utf-8")) == 2
+    assert result["duplicates"] == 0
+    assert result["verification"] == {"mode": "scratch", "rounds": 1}
+
+
 def test_samples_vary_instruction_without_changing_model_scope(tmp_path):
     task = setup(tmp_path)
     build = factory(tmp_path, [2, 3, 3], [])

@@ -156,7 +156,7 @@ def test_desktop_session_store_does_not_replace_corrupt_history(tmp_path):
     assert history.read_bytes() == original
 
 
-def test_desktop_server_chat_api(monkeypatch):
+def test_desktop_server_chat_api(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
     import local_coding_agent.mode_router as mode_router
 
@@ -167,21 +167,29 @@ def test_desktop_server_chat_api(monkeypatch):
         def complete(self, *a, **k):
             raise RuntimeError("no model in test")
 
+    (tmp_path / "window.py").write_text("x = 1\n", encoding="utf-8")
+    original = (tmp_path / "window.py").read_bytes()
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
     monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "build")
-    with DesktopServer() as server:
-        payload = json.dumps({"prompt": "Fix bug in window.py", "profile": "qwen2.5-coder"}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{server.url}/api/chat",
-            data=payload,
-            headers=_mutation_headers(server),
-            method="POST",
+    with DesktopServer(workspace=tmp_path) as server:
+        data = _post_chat(
+            server,
+            {
+                "prompt": "Fix bug in window.py",
+                "profile": "qwen2.5-coder",
+                "mode": "build",
+                "files": ["window.py"],
+            },
         )
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode("utf-8"))
-            assert data["status"] in ("accepted", "failed", "completed")
-            assert "thinking" in data
+        sessions = _get_json_sessions(server)
+    assert data["status"] == "failed"
+    assert data["mode"] == "build"
+    assert data["patch"] == ""
+    assert data["testResult"] == "REJECTED"
+    assert data["rejection"] == "no model in test"
+    assert "no model in test" in data["thinking"]
+    assert (tmp_path / "window.py").read_bytes() == original
+    assert all(session.get("patch", "") == "" for session in sessions)
 
 
 def _post_chat(server: DesktopServer, payload: dict):
@@ -361,13 +369,20 @@ def test_desktop_chat_mode_hybrid_resolves(monkeypatch):
         def chat(self, *a, **k):
             return {"message": {"content": "x"}}
 
+    classify_calls = []
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
-    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
+    monkeypatch.setattr(
+        mode_router,
+        "classify_fast",
+        lambda prompt, current_mode=None: classify_calls.append(prompt) or "chat",
+    )
     with DesktopServer() as server:
         # no mode -> hybrid -> classifier resolves to a concrete mode
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
-    assert data["mode"] in {"chat", "build", "plan"}
-    assert data["mode"] != "hybrid"
+    assert data["mode"] == "chat"
+    assert data["status"] == "completed"
+    assert data["message"] == "x"
+    assert classify_calls == ["hello there"]
 
 
 def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch):
@@ -378,12 +393,19 @@ def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch):
         def chat(self, *a, **k):
             return {"message": {"content": "x"}}
 
+    classify_calls = []
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
-    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
+    monkeypatch.setattr(
+        mode_router,
+        "classify_fast",
+        lambda prompt, current_mode=None: classify_calls.append(prompt) or "chat",
+    )
     with DesktopServer() as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder", "mode": "bogus"})
-    assert data["mode"] in {"chat", "build", "plan"}
-    assert data["mode"] != "hybrid"
+    assert data["mode"] == "chat"
+    assert data["status"] == "completed"
+    assert data["message"] == "x"
+    assert classify_calls == ["hello there"]
 
 
 def test_desktop_chat_hybrid_uses_small_model_router(monkeypatch):
@@ -433,17 +455,27 @@ def test_desktop_chat_hybrid_router_build_failure_falls_back(monkeypatch):
         def chat(self, *a, **k):
             return {"message": {"content": "x"}}
 
-    def broken_build_router(profile_name, *, client=None):
+    build_calls = []
+    classify_calls = []
+
+    def broken_build_router(*args, client=None):
+        build_calls.append((args, client))
         raise RuntimeError("no router model available")
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
-    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
+    monkeypatch.setattr(
+        mode_router,
+        "classify_fast",
+        lambda prompt, current_mode=None: classify_calls.append(prompt) or "chat",
+    )
     monkeypatch.setattr("local_coding_agent.mode_router.build_mode_router", broken_build_router)
     with DesktopServer() as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
+    assert build_calls == [((), None)]
+    assert classify_calls == ["hello there"]
     assert data["status"] == "completed"
-    assert data["mode"] in {"chat", "build", "plan"}
-    assert data["mode"] != "hybrid"
+    assert data["mode"] == "chat"
+    assert data["message"] == "x"
 
 
 def test_desktop_build_mode_question_bypasses_controller(monkeypatch, tmp_path):

@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlparse
 
 from ... import help_docs
 from ...controller import mediated_apply
-from ...controller._post_apply import baseline_restored, record_baseline, restore_baseline
+from ...controller._post_apply import baseline_restored, files_snapshot, record_baseline, restore_baseline
 from ...doctor import remediate_environment
 from ...memory import ModelMemoryManager
 from ...model_scanner import discover_llama_server_binary, get_live_system_path
@@ -169,10 +169,21 @@ def _new_task_record(
     return record
 
 
-def _present_task(record: Mapping[str, Any], queue_position: int | None = None) -> dict[str, Any]:
+def _present_task(
+    record: Mapping[str, Any],
+    queue_position: int | None = None,
+    workspace: str | Path | None = None,
+) -> dict[str, Any]:
     """Add observed stage/slot fields without inventing outcomes."""
     presented = dict(record)
     status = str(record.get("status") or "")
+    if status == "accepted":
+        snapshot = record.get("snapshot")
+        if isinstance(snapshot, Mapping) and workspace is not None:
+            current = files_snapshot(workspace, snapshot.keys())
+            presented["freshness"] = "current" if current == dict(snapshot) else "stale"
+        else:
+            presented["freshness"] = "unknown"
     started = record.get("started_at") is not None
     cancel_mode = record.get("cancel_mode")
     cancelling = status == "running" and record.get("cancel_requested_at") is not None
@@ -211,13 +222,15 @@ def _present_task(record: Mapping[str, Any], queue_position: int | None = None) 
     return presented
 
 
-def _present_task_list(tasks: list[Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _present_task_list(
+    tasks: list[Any], workspace: str | Path | None = None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     records = [t for t in tasks if isinstance(t, Mapping)]
     # Worker takes the oldest queued record first (newest-first store -> reversed).
     queued_ids = [str(t.get("id")) for t in reversed(records) if t.get("status") == "queued" and t.get("id")]
     positions = {task_id: index + 1 for index, task_id in enumerate(queued_ids)}
     running = next((t for t in records if t.get("status") == "running"), None)
-    presented = [_present_task(t, positions.get(str(t.get("id")))) for t in records]
+    presented = [_present_task(t, positions.get(str(t.get("id"))), workspace) for t in records]
     queue = {
         "running": running.get("id") if running else None,
         "queued": queued_ids,
@@ -2248,14 +2261,22 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 "test_files_policy": list(task_test_files),
             },
         )
-        with server.task_queue_lock:
-            stored = server.save_task(record)
+        try:
+            with server.task_queue_lock:
+                stored = server.save_task(record)
+        except Exception as error:
+            self._send_json({"status": "failed", "error": f"Cannot persist task: {error}"})
+            return
         self._send_json({"status": "queued", "task": _present_task(stored)})
 
     def _handle_tasks_list(self) -> None:
-        with self.server_inst.task_queue_lock:
-            tasks = self.server_inst.load_tasks()
-        presented, queue = _present_task_list(tasks)
+        try:
+            with self.server_inst.task_queue_lock:
+                tasks = self.server_inst.load_tasks()
+        except Exception as error:
+            self._send_json({"status": "failed", "tasks": [], "error": str(error)})
+            return
+        presented, queue = _present_task_list(tasks, self.server_inst.workspace)
         self._send_json({"tasks": presented, "queue": queue})
 
     def _handle_tasks_cancel(self) -> None:
@@ -2271,16 +2292,20 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 status = record.get("status")
                 now = time.time()
                 if status == "queued":
-                    updated = server.update_task(
-                        task_id, status="cancelled", finished_at=now, cancel_mode="queued"
-                    )
-                    response = {
-                        "status": "cancelled",
-                        "cancel_mode": "queued",
-                        "slot_held": False,
-                        "slot_released": False,
-                        "task": _present_task(updated or record),
-                    }
+                    try:
+                        updated = server.update_task(
+                            task_id, status="cancelled", finished_at=now, cancel_mode="queued"
+                        )
+                    except Exception as error:
+                        response = {"status": "failed", "error": f"Cannot persist task state: {error}"}
+                    else:
+                        response = {
+                            "status": "cancelled",
+                            "cancel_mode": "queued",
+                            "slot_held": False,
+                            "slot_released": False,
+                            "task": _present_task(updated or record),
+                        }
                 elif status == "running":
                     event = server._task_events.get(task_id)
                     if event is None:
@@ -2289,18 +2314,22 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                             "error": f"Task {task_id} has no active worker to cancel",
                         }
                     else:
-                        event.set()
                         fields: dict[str, Any] = {"cancel_mode": "running"}
                         if record.get("cancel_requested_at") is None:
                             fields["cancel_requested_at"] = now
-                        updated = server.update_task(task_id, **fields)
-                        response = {
-                            "status": "cancelling",
-                            "cancel_mode": "running",
-                            "slot_held": True,
-                            "slot_released": False,
-                            "task": _present_task(updated or record),
-                        }
+                        try:
+                            updated = server.update_task(task_id, **fields)
+                        except Exception as error:
+                            response = {"status": "failed", "error": f"Cannot persist cancellation: {error}"}
+                        else:
+                            event.set()
+                            response = {
+                                "status": "cancelling",
+                                "cancel_mode": "running",
+                                "slot_held": True,
+                                "slot_released": False,
+                                "task": _present_task(updated or record),
+                            }
                 else:
                     response = {"status": "failed", "error": f"Task {task_id} is already {status}"}
         self._send_json(response)
@@ -2325,6 +2354,14 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     response = {
                         "status": "failed",
                         "error": f"Task {source_id} is still {status}; retry after it finishes",
+                    }
+                elif previous.get("checks_redacted") is True or previous.get("goal_redacted") is True:
+                    response = {
+                        "status": "failed",
+                        "error": (
+                            f"Task {source_id} has redacted goal or checks; masked input cannot be re-run — "
+                            "re-submit the raw task"
+                        ),
                     }
                 else:
                     goal = previous.get("goal")
@@ -2403,15 +2440,79 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                     "test_files_policy": list(task_test_files),
                                 },
                             )
-                            stored = server.save_task(record)
-                            response = {
-                                "status": "queued",
-                                "task": _present_task(stored),
-                                "retry_of": source_id,
-                            }
+                            try:
+                                stored = server.save_task(record)
+                            except Exception as error:
+                                response = {
+                                    "status": "failed",
+                                    "error": f"Cannot persist task retry: {error}",
+                                }
+                            else:
+                                response = {
+                                    "status": "queued",
+                                    "task": _present_task(stored),
+                                    "retry_of": source_id,
+                                }
         if response is None:
             response = {"status": "failed", "error": "Retry was not queued"}
         self._send_json(response)
+
+    def _validate_task_apply(
+        self,
+        task_id: str,
+        patch_str: str,
+        files: list[str],
+        checks: list[str],
+        allow_test_edits: bool,
+        apply_test_files: tuple[str, ...],
+        workspace: Path,
+    ) -> tuple[str | None, str | None]:
+        with self.server_inst.task_queue_lock:
+            target = self.server_inst.get_task(task_id)
+        if target is None:
+            return "unknown_task", f"Unknown task id: {task_id}"
+        status = target.get("status")
+        if status in ("queued", "running"):
+            return "task_not_ready", f"Task {task_id} is still {status}; proposal is not ready to apply"
+        if status != "accepted":
+            return "proposal_not_accepted", f"Task {task_id} is {status}; only an accepted proposal may be applied"
+        if target.get("patch_masked") is True:
+            return (
+                "patch_unavailable",
+                "Task patch was masked in storage; the exact original is unavailable — re-submit the raw task",
+            )
+        if target.get("checks_redacted") is True:
+            return (
+                "checks_unavailable",
+                "Task checks were redacted; masked commands cannot be executed — re-submit the raw task",
+            )
+        if patch_str != str(target.get("patch") or ""):
+            return "task_version_mismatch", f"Apply patch does not match the stored proposal for task {task_id}"
+        if list(files) != list(target.get("files") or []):
+            return "task_version_mismatch", f"Apply files do not match the stored proposal for task {task_id}"
+        if list(checks) != list(target.get("checks") or []):
+            return "task_version_mismatch", f"Apply checks do not match the stored proposal for task {task_id}"
+        stored_allow = target.get("allow_test_edits") is True
+        stored_policy = [str(x) for x in (target.get("test_files_policy") or []) if isinstance(x, str)]
+        if bool(allow_test_edits) != stored_allow or list(apply_test_files) != stored_policy:
+            return (
+                "task_policy_mismatch",
+                f"Apply test-edit policy does not match the stored proposal for task {task_id}",
+            )
+        snapshot = target.get("snapshot")
+        if not isinstance(snapshot, Mapping):
+            return (
+                "freshness_unknown",
+                "Task has no recorded workspace snapshot; exact proposal freshness cannot be verified",
+            )
+        current = files_snapshot(workspace, snapshot.keys())
+        if current != dict(snapshot):
+            changed = sorted(name for name in snapshot if current.get(name) != snapshot.get(name))
+            return (
+                "stale_workspace",
+                f"Workspace inputs changed since the proposal was recorded: {', '.join(changed)}",
+            )
+        return None, None
 
     def _handle_apply(self) -> None:
         data = self._read_json_body()
@@ -2470,6 +2571,23 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         # verified rollback). Holding the lock across apply->checks->rollback
         # closes the race on last_applied_files.
         with self.server_inst.apply_lock:
+            if task_id:
+                kind, message = self._validate_task_apply(
+                    task_id, patch_str, files, checks, allow_test_edits, apply_test_files, workspace
+                )
+                if kind is not None:
+                    self._send_json({
+                        "status": "rejected",
+                        "error": message,
+                        "rejection": message,
+                        "error_kind": kind,
+                        "outcome": "unchanged",
+                        "workspace_state": "original",
+                        "rolled_back": False,
+                        "checks": [],
+                        "risks": [],
+                    })
+                    return
             changed_pre, _ = parse_unified_diff(patch_str)
             baseline = record_baseline(workspace, changed_pre)
             result = mediated_apply(workspace, patch_str, task)
@@ -2526,28 +2644,31 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             risks = payload.get("risks") or []
 
             if task_id:
-                with self.server_inst.task_queue_lock:
-                    target = self.server_inst.get_task(task_id)
-                    updated = None
-                    if target is None:
-                        payload["task_update_error"] = f"Unknown task id: {task_id}"
-                    elif target.get("status") in ("queued", "running"):
-                        payload["task_update_error"] = (
-                            f"Task {task_id} is still {target.get('status')}; outcome not recorded"
-                        )
-                    else:
-                        task_fields: dict[str, Any] = {
-                            "outcome": outcome,
-                            "workspace_state": workspace_state,
-                            "last_apply_at": time.time(),
-                            "test_edits": payload["test_edits"],
-                            "test_files": payload["test_files"],
-                        }
-                        if payload.get("redacted_secrets"):
-                            prior = target.get("redacted_secrets", 0)
-                            base = int(prior) if isinstance(prior, int) and prior > 0 else 0
-                            task_fields["redacted_secrets"] = base + int(payload["redacted_secrets"])
-                        updated = self.server_inst.update_task(task_id, **task_fields)
+                updated = None
+                try:
+                    with self.server_inst.task_queue_lock:
+                        target = self.server_inst.get_task(task_id)
+                        if target is None:
+                            payload["task_update_error"] = f"Unknown task id: {task_id}"
+                        elif target.get("status") in ("queued", "running"):
+                            payload["task_update_error"] = (
+                                f"Task {task_id} is still {target.get('status')}; outcome not recorded"
+                            )
+                        else:
+                            task_fields: dict[str, Any] = {
+                                "outcome": outcome,
+                                "workspace_state": workspace_state,
+                                "last_apply_at": time.time(),
+                                "test_edits": payload["test_edits"],
+                                "test_files": payload["test_files"],
+                            }
+                            if payload.get("redacted_secrets"):
+                                prior = target.get("redacted_secrets", 0)
+                                base = int(prior) if isinstance(prior, int) and prior > 0 else 0
+                                task_fields["redacted_secrets"] = base + int(payload["redacted_secrets"])
+                            updated = self.server_inst.update_task(task_id, **task_fields)
+                except Exception as error:
+                    payload["task_update_error"] = str(error)
                 if applied:
                     self.server_inst.last_applied_task_id = task_id if updated is not None else None
             elif applied:

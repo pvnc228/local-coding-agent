@@ -541,6 +541,7 @@ build_server(service).run(transport="stdio")
                 "status": "accepted",
                 "request_id": "r1",
                 "workspace_ref": "fixture",
+                "version": "preview-v1",
                 "summary": "change tests",
                 "files": ["tests/test_a.py"],
                 "checks": ["pytest tests/test_a.py -q"],
@@ -804,6 +805,384 @@ build_server(service).run(transport="stdio")
         self.assertEqual(applied.structured_content["redacted_secrets"], 0)
         self.assertFalse(applied.structured_content["test_edits"])
         self.assertEqual(applied.structured_content["test_files"], [])
+
+    def test_apply_confirmation_binds_proposal_version_after_eviction_and_recreation(self):
+        from mcp.client import Client
+        from mcp.types import ElicitResult
+
+        from local_coding_agent.service import DelegationRequest, DelegationService
+        from local_coding_agent.task import TaskEnvelope
+
+        class Model:
+            def __init__(self):
+                self.patch = ""
+
+            def chat(self, messages, *, tools=None):
+                return {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "status": "candidate",
+                                "summary": "update value",
+                                "patch": self.patch,
+                                "checks": [],
+                                "risks": [],
+                            }
+                        ),
+                    }
+                }
+
+        model = Model()
+        check = (
+            f'"{sys.executable}" -B -c "from pathlib import Path; '
+            "Path('stale.marker').write_text('ran', encoding='utf-8')\""
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "value.py"
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            service = DelegationService(
+                {"fixture": workspace},
+                model_factory=lambda profile: model,
+                max_cached_results=1,
+            )
+
+            def delegate(key, summary, secret):
+                model.patch = (
+                    "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+                    "@@ -1 +1 @@\n-VALUE = 1\n"
+                    f'+PASSWORD = "{secret}"\n'
+                )
+                return service.delegate(
+                    "mcp-stdio",
+                    DelegationRequest(
+                        request_id=key,
+                        workspace_ref="fixture",
+                        model_profile="qwen2.5-1.5b",
+                        task=TaskEnvelope(
+                            id=f"task-{key}",
+                            goal=summary,
+                            files=("value.py",),
+                            checks=(check,),
+                        ),
+                    ),
+                )
+
+            self.assertEqual(delegate("A", "alpha", "alpha-example")["status"], "accepted")
+            first_preview = service.proposal_preview("mcp-stdio", "fixture", "A")
+            self.assertTrue(first_preview["patch_masked"])
+            self.assertNotIn("alpha-example", json.dumps(first_preview))
+            server = build_server(service, enable_tasks=True)
+            seen_messages = []
+            declined_digest = []
+
+            async def decline_once(context, params):
+                message = str(getattr(params, "message", ""))
+                seen_messages.append(message)
+                declined_digest.append(
+                    next(
+                        line.split(":", 1)[1].strip()
+                        for line in message.splitlines()
+                        if line.startswith("proposal_digest:")
+                    )
+                )
+                return ElicitResult(action="decline")
+
+            async def run_decline():
+                async with Client(server, elicitation_callback=decline_once) as client:
+                    return await client.call_tool(
+                        "apply_proposal", {"request_id": "A", "workspace_ref": "fixture"}
+                    )
+
+            declined = asyncio.run(run_decline())
+            self.assertEqual(declined.structured_content["error"]["kind"], "apply_declined")
+
+            # Evict A (alpha), fill the slot with B, then recreate A with a different secret.
+            self.assertEqual(delegate("B", "other", "third-example")["status"], "accepted")
+            self.assertEqual(delegate("A", "alpha", "bravo-example")["status"], "accepted")
+            second_preview = service.proposal_preview("mcp-stdio", "fixture", "A")
+            self.assertNotEqual(first_preview["version"], second_preview["version"])
+            self.assertNotEqual(_proposal_digest(first_preview), _proposal_digest(second_preview))
+            self.assertEqual(first_preview["patch"], second_preview["patch"])  # identical masked display
+            for result_preview in (first_preview, second_preview):
+                self.assertNotIn("alpha-example", json.dumps(result_preview))
+                self.assertNotIn("bravo-example", json.dumps(result_preview))
+
+            async def accept_old(context, params):
+                message = str(getattr(params, "message", ""))
+                seen_messages.append(message)
+                return ElicitResult(
+                    action="accept",
+                    content={
+                        "confirm": True,
+                        "proposal_id": "A",
+                        "workspace_ref": "fixture",
+                        "proposal_digest": declined_digest[0],
+                    },
+                )
+
+            async def run_stale():
+                async with Client(server, elicitation_callback=accept_old) as client:
+                    return await client.call_tool(
+                        "apply_proposal", {"request_id": "A", "workspace_ref": "fixture"}
+                    )
+
+            stale = asyncio.run(run_stale())
+            self.assertEqual(stale.structured_content["error"]["kind"], "apply_confirmation_mismatch")
+            self.assertFalse(stale.structured_content["applied"])
+            self.assertEqual(target.read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertFalse((workspace / "stale.marker").exists())
+            combined = json.dumps(stale.structured_content) + "\n".join(seen_messages)
+            for secret in ("alpha-example", "bravo-example", "third-example"):
+                self.assertNotIn(secret, combined)
+
+            async def accept_current(context, params):
+                message = str(getattr(params, "message", ""))
+                seen_messages.append(message)
+                return ElicitResult(
+                    action="accept",
+                    content={
+                        "confirm": True,
+                        "proposal_id": "A",
+                        "workspace_ref": "fixture",
+                        "proposal_digest": next(
+                            line.split(":", 1)[1].strip()
+                            for line in message.splitlines()
+                            if line.startswith("proposal_digest:")
+                        ),
+                    },
+                )
+
+            async def run_current():
+                async with Client(server, elicitation_callback=accept_current) as client:
+                    return await client.call_tool(
+                        "apply_proposal", {"request_id": "A", "workspace_ref": "fixture"}
+                    )
+
+            applied = asyncio.run(run_current())
+            self.assertTrue(applied.structured_content["applied"], applied.structured_content)
+            self.assertEqual(target.read_text(encoding="utf-8"), 'PASSWORD = "bravo-example"\n')
+            self.assertTrue((workspace / "stale.marker").exists())
+            self.assertNotIn("bravo-example", seen_messages[-1])
+            self.assertNotIn("alpha-example", seen_messages[-1])
+
+    def test_apply_confirmation_version_checked_after_waiting_for_worker_slot(self):
+        from mcp.client import Client
+        from mcp.types import ElicitResult
+
+        from local_coding_agent.service import DelegationRequest, DelegationService
+        from local_coding_agent.task import TaskEnvelope
+
+        entered = threading.Event()
+        release = threading.Event()
+        confirmed = threading.Event()
+
+        class Model:
+            def chat(self, messages, *, tools=None):
+                goal = ""
+                try:
+                    payload = json.loads(messages[1]["content"])
+                    goal = str(payload.get("goal", ""))
+                except Exception:
+                    pass
+                if goal == "block":
+                    entered.set()
+                    release.wait(timeout=10)
+                    patch = ""
+                elif goal == "alpha":
+                    patch = (
+                        "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+                        "@@ -1 +1 @@\n-VALUE = 1\n"
+                        '+PASSWORD = "alpha-example"\n'
+                    )
+                elif goal == "bravo":
+                    patch = (
+                        "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+                        "@@ -1 +1 @@\n-VALUE = 1\n"
+                        '+PASSWORD = "bravo-example"\n'
+                    )
+                else:
+                    patch = ""
+                return {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "status": "candidate",
+                                "summary": "done",
+                                "patch": patch,
+                                "checks": [],
+                                "risks": [],
+                            }
+                        ),
+                    }
+                }
+
+        model = Model()
+        check = f'"{sys.executable}" -B -c "pass"'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "value.py"
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            service = DelegationService(
+                {"fixture": workspace},
+                model_factory=lambda profile: model,
+                max_cached_results=2,
+            )
+
+            def delegate_direct(key, goal, checks=()):
+                return service.delegate(
+                    "mcp-stdio",
+                    DelegationRequest(
+                        request_id=key,
+                        workspace_ref="fixture",
+                        model_profile="qwen2.5-1.5b",
+                        task=TaskEnvelope(
+                            id=f"task-{key}",
+                            goal=goal,
+                            files=("value.py",),
+                            checks=checks,
+                        ),
+                    ),
+                )
+
+            self.assertEqual(delegate_direct("A", "alpha", (check,))["status"], "accepted")
+            server = build_server(service, enable_tasks=True, max_workers=1, max_queue=4)
+            preview_calls = []
+            original_preview = service.proposal_preview
+
+            def counting_preview(*args, **kwargs):
+                preview_calls.append(args)
+                return original_preview(*args, **kwargs)
+
+            service.proposal_preview = counting_preview
+
+            async def accept(context, params):
+                message = str(getattr(params, "message", ""))
+                confirmed.set()
+                return ElicitResult(
+                    action="accept",
+                    content={
+                        "confirm": True,
+                        "proposal_id": "A",
+                        "workspace_ref": "fixture",
+                        "proposal_digest": next(
+                            line.split(":", 1)[1].strip()
+                            for line in message.splitlines()
+                            if line.startswith("proposal_digest:")
+                        ),
+                    },
+                )
+
+            async def run():
+                async with Client(server, elicitation_callback=accept) as client:
+                    occupying = asyncio.create_task(
+                        client.call_tool(
+                            "delegate_code",
+                            {
+                                "request_id": "R",
+                                "workspace_ref": "fixture",
+                                "model_profile": "qwen2.5-1.5b",
+                                "task": {"id": "r", "goal": "block", "files": ["value.py"]},
+                            },
+                        )
+                    )
+                    await asyncio.to_thread(entered.wait, 3)
+                    applying = asyncio.create_task(
+                        client.call_tool("apply_proposal", {"request_id": "A", "workspace_ref": "fixture"})
+                    )
+                    while not confirmed.is_set():
+                        await asyncio.sleep(0.01)
+                    while len(preview_calls) < 2:
+                        await asyncio.sleep(0.01)
+                    # The apply handler has passed the synchronous preview check and is waiting on the gate.
+                    self.assertEqual(delegate_direct("B", "third")["status"], "accepted")
+                    self.assertEqual(delegate_direct("A", "bravo")["status"], "accepted")
+                    release.set()
+                    occupied = await occupying
+                    applied = await applying
+                    return occupied, applied
+
+            occupied, applied = asyncio.run(run())
+            self.assertFalse(occupied.is_error, occupied.structured_content)
+            self.assertEqual(applied.structured_content["error"]["kind"], "apply_confirmation_mismatch")
+            self.assertFalse(applied.structured_content.get("applied", False))
+            self.assertEqual(target.read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertNotIn("alpha-example", json.dumps(applied.structured_content))
+            self.assertNotIn("bravo-example", json.dumps(applied.structured_content))
+
+    def test_apply_proposal_rejects_preview_without_nonempty_version_before_apply(self):
+        from mcp.client import Client
+        from mcp.types import ElicitResult
+
+        base_preview = {
+            "status": "accepted",
+            "request_id": "r1",
+            "workspace_ref": "fixture",
+            "summary": "change",
+            "files": ["value.py"],
+            "checks": ["pytest"],
+            "checks_redacted": False,
+            "patch": "diff --git a/value.py b/value.py\n+VALUE = 2\n",
+            "test_edits": False,
+            "test_files": [],
+            "snapshot": {"value.py": "digest"},
+            "freshness": "current",
+            "patch_masked": False,
+            "patch_note": "",
+            "redacted_secrets": 0,
+        }
+        for label, preview in (
+            ("missing", {k: v for k, v in base_preview.items() if k != "version"}),
+            ("empty", {**base_preview, "version": ""}),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp_dir:
+                workspace = Path(temp_dir)
+                (workspace / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+                service = DelegationService(
+                    {"fixture": workspace}, model_factory=lambda profile: FakeModel()
+                )
+                server = build_server(service, enable_tasks=True)
+                called = []
+                apply_result = {"status": "accepted", "applied": True}
+
+                async def accept(context, params):
+                    message = str(getattr(params, "message", ""))
+                    digest = next(
+                        (
+                            line.split(":", 1)[1].strip()
+                            for line in message.splitlines()
+                            if line.startswith("proposal_digest:")
+                        ),
+                        "whatever",
+                    )
+                    return ElicitResult(
+                        action="accept",
+                        content={
+                            "confirm": True,
+                            "proposal_id": "r1",
+                            "workspace_ref": "fixture",
+                            "proposal_digest": digest,
+                        },
+                    )
+
+                async def run():
+                    async with Client(server, elicitation_callback=accept) as client:
+                        return await client.call_tool(
+                            "apply_proposal", {"request_id": "r1", "workspace_ref": "fixture"}
+                        )
+
+                with mock.patch.object(service, "proposal_preview", return_value=preview), \
+                     mock.patch.object(service, "apply", side_effect=lambda *a, **k: called.append(1) or apply_result):
+                    result = asyncio.run(run())
+                self.assertTrue(result.is_error)
+                self.assertEqual(called, [])
+                self.assertEqual((workspace / "value.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+                structured = result.structured_content
+                if isinstance(structured, dict):
+                    self.assertEqual(structured["status"], "failed")
+                    self.assertEqual(structured["error"]["kind"], "apply_confirmation_mismatch")
 
     def test_model_profile_mcp_resource(self):
         with tempfile.TemporaryDirectory() as temp_dir:

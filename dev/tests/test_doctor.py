@@ -145,6 +145,43 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("text_response_instead_of_tool_call", by_name["Native Tool Call"].message)
         self.assertIsNotNone(by_name["Native Tool Call"].details["hint"])
 
+        with patch("local_coding_agent.doctor.build_client") as build_client:
+            build_client.return_value.available_models.return_value = {
+                "models": [{"name": profile.model}]
+            }
+            build_client.return_value.chat.return_value = {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "1", "function": {"name": "ping", "arguments": '{"ok": true}'}}
+                    ],
+                }
+            }
+            native_checks, _ = check_profile_backend(profile, probe_tools=True)
+        native = {check.name: check for check in native_checks}["Native Tool Call"]
+        self.assertEqual(native.status, "ok")
+        self.assertEqual(native.details["kind"], "native_tool_call")
+
+        with patch("local_coding_agent.doctor.build_client") as build_client:
+            build_client.return_value.available_models.return_value = {
+                "models": [{"name": profile.model}]
+            }
+            build_client.return_value.chat.return_value = {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "1", "function": {"name": "ping", "arguments": "{broken"}}
+                    ],
+                }
+            }
+            broken_checks, _ = check_profile_backend(profile, probe_tools=True)
+        broken = {check.name: check for check in broken_checks}["Native Tool Call"]
+        self.assertEqual(broken.status, "warn")
+        self.assertIn("protocol_error", broken.message)
+        self.assertIsNotNone(broken.details["hint"])
+
     def test_diagnose_environment_with_profile_skips_fixed_ollama_check(self):
         from local_coding_agent.doctor import check_profile_backend
 

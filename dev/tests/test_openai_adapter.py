@@ -149,6 +149,75 @@ class OpenAICompatibleClientTests(unittest.TestCase):
         self.assertEqual(messages[2]["role"], "tool")
         self.assertEqual(messages[2]["tool_call_id"], "call-1")
 
+    def test_run_quality_forced_final_schema_reaches_openai_http_payload(self):
+        from local_coding_agent.controller import Controller
+        from local_coding_agent.quality import run_quality
+        from local_coding_agent.task import TaskEnvelope
+        import tempfile
+        from pathlib import Path
+
+        first = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"path": "allowed.py"}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        final = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "status": "candidate",
+                                    "summary": "done",
+                                    "patch": "",
+                                    "checks": [],
+                                    "risks": [],
+                                }
+                            ),
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        transport = FakeTransport([(200, first), (200, final)])
+        client = OpenAICompatibleClient(openai_profile(), transport=transport)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("x" * 500, encoding="utf-8")
+            task = TaskEnvelope(id="openai-schema", goal="read the file", files=("allowed.py",))
+            result = run_quality(
+                task, lambda _index: Controller(client, workspace, max_context_bytes=2000)
+            )
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["model_calls"], 2)
+        self.assertEqual(len(transport.requests), 2)
+        final_payload = json.loads(transport.requests[1]["body"].decode("utf-8"))
+        schema = final_payload["response_format"]
+        self.assertEqual(schema["type"], "json_schema")
+        self.assertEqual(schema["json_schema"]["name"], "final_result")
+        self.assertTrue(schema["json_schema"]["strict"])
+        self.assertEqual(final_payload["tools"], [])
+        self.assertEqual(final_payload["model"], "ling-3.0-tiny-q6k")
+
     def test_chat_forwards_response_format_json_schema(self):
         transport = FakeTransport(
             [(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "{}"}}]}).encode("utf-8"))]

@@ -19,15 +19,15 @@ from ..prompt_boundary import (
 )
 from ..redaction import redact_data, redact_json_text, redact_result
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
-from ..ollama_adapter import classify_backend_error
+from ..ollama_adapter import classify_diagnostic_error
 from ..semantic_linter import lint_patch_in_memory
 from ..task import TaskEnvelope
 from ..test_policy import annotate_test_edits, check_target_issues, test_edit_issues
 from ..tool_call_parser import extract_tool_calls
 from ..validators import validate_candidate
 from ._constants import SYSTEM_CONTRACT, TOOL_DEFINITIONS, ModelClient
-from ._post_apply import files_snapshot, run_post_apply_checks, mediated_apply
-from ._scratch import verify_in_scratch
+from ._post_apply import run_post_apply_checks, mediated_apply
+from ._scratch import verify_in_scratch, workspace_fingerprint
 
 
 # Backend rejection when the prompt exceeds the model's context window
@@ -223,10 +223,23 @@ class Controller:
         self._scratch_cache = None
         self.preflight_budget = preflight_budget
         self.cancel_event = cancel_event
+        self.completion_event: Event | None = None
+        self._tracks_completion = True
         self.system_contract = system_contract or SYSTEM_CONTRACT
         self.blocked_tools = set(blocked_tools or ())
         self._secrets_redacted = 0
         self._redacted_message_ids: dict[int, dict[str, Any]] = {}
+
+    def _diagnostic_profile(self):
+        model = self.model
+        for _ in range(4):
+            profile = getattr(model, "profile", None)
+            if profile is not None:
+                return profile
+            model = getattr(model, "__wrapped__", None) or getattr(model, "_model", None)
+            if model is None:
+                return None
+        return None
 
     def _finalize_result(self, result: dict[str, Any]) -> dict[str, Any]:
         finalized, count = redact_result(result)
@@ -245,6 +258,7 @@ class Controller:
         apply: bool = False,
     ) -> dict[str, Any]:
         audit: list[dict[str, Any]] = [{"event": "task_received", "task_id": task.id}]
+        completion_event = completion_event or self.completion_event
         self._secrets_redacted = 0
         self._redacted_message_ids = {}
         try:
@@ -539,20 +553,26 @@ class Controller:
                     return best_candidate
                 if last_invalid_candidate is not None:
                     return last_invalid_candidate
-                backend_kind = classify_backend_error(error)
-                if backend_kind == "offline":
-                    return self._failure("failed", "backend_offline", str(error), audit)
                 if _is_context_overflow(error):
                     if not forced_final_used:
                         force_final_reason = "context_overflow"
                         audit.append({"event": "context_overflow", "turn": turn, "action": "forced_final_turn"})
                         continue
-                    return self._failure(
+                    failure = self._failure(
                         "failed", "context_overflow", _context_overflow_message(error), audit
                     )
-                if backend_kind == "server_error":
-                    return self._failure("failed", "backend_error", str(error), audit)
-                return self._failure("failed", "model_error", str(error), audit)
+                    diagnosis = classify_diagnostic_error(error, profile=self._diagnostic_profile(), stage="endpoint")
+                    failure["error"]["hint"] = diagnosis.get("hint")
+                    failure["error"]["stage"] = diagnosis.get("stage")
+                    return failure
+                diagnosis = classify_diagnostic_error(
+                    error, profile=self._diagnostic_profile(), stage="endpoint"
+                )
+                failure = self._failure("failed", diagnosis["kind"], diagnosis["message"], audit)
+                if diagnosis.get("hint"):
+                    failure["error"]["hint"] = diagnosis["hint"]
+                failure["error"]["stage"] = diagnosis.get("stage")
+                return failure
             audit.append({
                 "event": "model_response",
                 "turn": turn,
@@ -1165,13 +1185,24 @@ class Controller:
         return result.get('audit', audit)
 
     def _verify_candidate(self, task, patch, cancel_event, audit):
-        inputs = tuple(sorted(files_snapshot(self.workspace_root, task.files).items()))
-        key = (str(self.workspace_root), task.files, task.checks, inputs, patch.replace('\r\n', '\n').strip())
-        if self._scratch_cache is not None and key in self._scratch_cache:
+        key = None
+        if self._scratch_cache is not None:
+            fingerprint = workspace_fingerprint(self.workspace_root)
+            if fingerprint is not None:
+                key = (
+                    str(self.workspace_root),
+                    task.files,
+                    task.checks,
+                    task.allow_test_edits,
+                    task.test_files,
+                    fingerprint,
+                    patch,
+                )
+        if key is not None and key in self._scratch_cache:
             audit.append({'event': 'scratch_duplicate_skipped'})
             return self._scratch_cache[key]
         verdict = verify_in_scratch(self.workspace_root, patch, task, cancel_event=cancel_event, audit=audit)
-        if self._scratch_cache is not None and verdict.state in ('passed', 'failed'):
+        if key is not None and verdict.state in ('passed', 'failed'):
             self._scratch_cache[key] = verdict
         return verdict
 

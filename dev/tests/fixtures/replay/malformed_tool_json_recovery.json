@@ -1,7 +1,7 @@
 {
   "name": "malformed_tool_json_recovery",
-  "description": "A truncated tool-call JSON argument string is fed back as invalid_json; the model recovers with a valid final JSON.",
-  "source": "synthetic canonical replay of the malformed tool JSON seen in C106 runs",
+  "description": "A truncated tool-call JSON argument string is fed back as invalid_json; the malformed call is never executed and the model recovers with a valid final JSON.",
+  "source": "synthetic fixture",
   "tags": ["malformed_json", "truncated_json", "tool_error"],
   "task": {
     "id": "replay-malformed-tool-json",
@@ -36,8 +36,16 @@
   "expected": {
     "status": "accepted",
     "model_calls": 2,
+    "patch_equals": "",
+    "changed_files": [],
+    "validation_valid": true,
     "audit_events_include": ["tool_json_error", "tool_result"],
-    "audit_counts": {"tool_json_error": 1},
-    "messages_include": ["invalid_json"]
+    "audit_events_absent": ["tool_call"],
+    "audit_counts": {"tool_json_error": 1, "tool_result": 1},
+    "scratch_runs": 0,
+    "executor_calls": {},
+    "turn_messages": [
+      {"turn": 2, "role": "tool", "tool_name": "unknown", "contains": ["invalid_json", "error_code"]}
+    ]
   }
 }

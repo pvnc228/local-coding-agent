@@ -45,12 +45,44 @@ def _normalize_escaped_whitespace_edit(text: str) -> str:
     escapes such as ``"\\t"`` or ``"\\\\n"`` stay literal.
     """
 
+    def decode_escape(position: int) -> tuple[str, int] | None:
+        if text[position] != "\\" or position + 1 >= len(text):
+            return None
+        next_char = text[position + 1]
+        if (
+            next_char == "r"
+            and position + 3 < len(text)
+            and text[position + 2] == "\\"
+            and text[position + 3] == "n"
+        ):
+            return "\n", position + 4
+        if next_char in {"t", "n", "r"}:
+            return ("\t" if next_char == "t" else "\n"), position + 2
+        if next_char == "\\":
+            return "\\\\", position + 2
+        return None
+
     out: list[str] = []
     index = 0
     length = len(text)
     quote: str | None = None
+    comment: str | None = None
     while index < length:
         char = text[index]
+        if comment is not None:
+            if char == "\n":
+                comment = None
+            elif char == "\\":
+                decoded = decode_escape(index)
+                if decoded is not None:
+                    replacement, index = decoded
+                    out.append(replacement)
+                    if replacement == "\n":
+                        comment = None
+                    continue
+            out.append(char)
+            index += 1
+            continue
         if quote is not None:
             out.append(char)
             if char == "\\" and index + 1 < length:
@@ -61,29 +93,26 @@ def _normalize_escaped_whitespace_edit(text: str) -> str:
                 quote = None
             index += 1
             continue
+        if char == "#":
+            comment = "hash"
+            out.append(char)
+            index += 1
+            continue
         if char in {'"', "'"}:
             quote = char
             out.append(char)
             index += 1
             continue
-        if char == "\\" and index + 1 < length:
-            next_char = text[index + 1]
-            if (
-                next_char == "r"
-                and index + 3 < length
-                and text[index + 2] == "\\"
-                and text[index + 3] == "n"
-            ):
-                out.append("\n")
-                index += 4
-                continue
-            if next_char in {"t", "n", "r"}:
-                out.append("\t" if next_char == "t" else "\n")
-                index += 2
-                continue
-            if next_char == "\\":
-                out.append("\\\\")
-                index += 2
+        if char == "/" and index + 1 < length and text[index + 1] == "/":
+            comment = "slash"
+            out.append("//")
+            index += 2
+            continue
+        if char == "\\":
+            decoded = decode_escape(index)
+            if decoded is not None:
+                replacement, index = decoded
+                out.append(replacement)
                 continue
         out.append(char)
         index += 1

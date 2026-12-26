@@ -212,6 +212,65 @@ def test_verify_reports_spawn_stage_for_missing_command(tmp_path):
     assert "definitely-missing-python-xyz" in report["error"]
 
 
+def test_verify_spawn_failure_masks_sensitive_args_in_report_and_cli(tmp_path, capsys):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "local-coding-agent": {
+                        "command": "definitely-missing-python-xyz",
+                        "args": [
+                            "-m", "local_coding_agent", "serve-mcp",
+                            "--token", "dummy-review-value",
+                            "--api-key=inline-review-value",
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = verify_mcp_config(
+        "claude", workspace=workspace, target_path=config_path, timeout=5, check_backend=False
+    )
+    assert report["ok"] is False and report["stage"] == "spawn"
+    serialized = json.dumps(report)
+    assert "dummy-review-value" not in serialized
+    assert "inline-review-value" not in serialized
+    assert "[REDACTED]" in report["args"]
+    assert report["args"][:4] == ["-m", "local_coding_agent", "serve-mcp", "--token"]
+
+    code_json = handle_subcommand(
+        build_parser().parse_args(
+            [
+                "init-mcp", "--client", "claude", "--workspace", str(workspace),
+                "--path", str(config_path), "--verify", "--json",
+            ]
+        )
+    )
+    out_json = capsys.readouterr()
+    assert code_json == 1
+    assert "dummy-review-value" not in out_json.out + out_json.err
+    assert "inline-review-value" not in out_json.out + out_json.err
+
+    code_text = handle_subcommand(
+        build_parser().parse_args(
+            [
+                "init-mcp", "--client", "claude", "--workspace", str(workspace),
+                "--path", str(config_path), "--verify",
+            ]
+        )
+    )
+    out_text = capsys.readouterr()
+    assert code_text == 1
+    assert "dummy-review-value" not in out_text.out + out_text.err
+    assert "inline-review-value" not in out_text.out + out_text.err
+    assert "[FAILED] MCP verification" in out_text.out
+
+
 def test_verify_reports_initialize_stage_when_server_exits(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -376,7 +435,7 @@ def test_verify_reads_codex_toml_config_and_reports_command(tmp_path):
         'enabled = true\n',
         encoding="utf-8",
     )
-    with mock.patch.object(mcp_config, "_run_mcp_handshake", return_value=_ok_handshake()):
+    with mock.patch.object(mcp_config, "_run_mcp_handshake", return_value=_ok_handshake()) as handshake:
         report = verify_mcp_config(
             "codex",
             workspace=workspace,
@@ -390,6 +449,170 @@ def test_verify_reads_codex_toml_config_and_reports_command(tmp_path):
     assert report["args"] == ["-m", "local_coding_agent", "serve-mcp", "--workspace", "."]
     assert report["cwd"] == str(workspace.resolve())
     assert report["stage"] == "done"
+    assert handshake.call_count == 1
+
+
+def test_verify_disabled_codex_entry_is_reported_without_launching_or_backend_check(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[mcp_servers.local-coding-agent]\n'
+        'enabled = false\n'
+        'command = "python"\n'
+        'args = ["-m", "local_coding_agent", "serve-mcp", "--token", "dummy-review-value"]\n'
+        '[mcp_servers.other.env]\n'
+        'API_KEY = "neighbor-secret-value"\n',
+        encoding="utf-8",
+    )
+    with mock.patch.object(mcp_config, "_run_mcp_handshake", side_effect=AssertionError("must not launch")) as handshake:
+        report = verify_mcp_config(
+            "codex",
+            workspace=workspace,
+            target_path=config_path,
+            timeout=5,
+            check_backend=True,
+        )
+    handshake.assert_not_called()
+    assert report["ok"] is False
+    assert report["stage"] == "disabled"
+    assert report["error_kind"] == "mcp_server_disabled"
+    assert report["disabled"] is True
+    assert report["backend"] == {"status": "skipped", "reason": "server entry is disabled"}
+    assert not any("--profile" in warning for warning in report.get("warnings", []))
+    serialized = json.dumps(report)
+    assert "dummy-review-value" not in serialized
+    assert "neighbor-secret-value" not in serialized
+
+
+def test_verify_disabled_opencode_entry_is_reported_without_launching(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "opencode.jsonc"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "local-coding-agent": {
+                        "type": "local",
+                        "command": ["python", "-m", "local_coding_agent", "serve-mcp", "--token", "dummy-review-value"],
+                        "enabled": False,
+                    },
+                    "other": {"type": "local", "command": ["echo"], "environment": {"API_KEY": "neighbor-secret-value"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with mock.patch.object(mcp_config, "_run_mcp_handshake", side_effect=AssertionError("must not launch")) as handshake:
+        report = verify_mcp_config(
+            "opencode",
+            workspace=workspace,
+            target_path=config_path,
+            timeout=5,
+            check_backend=True,
+        )
+    handshake.assert_not_called()
+    assert report["ok"] is False
+    assert report["stage"] == "disabled"
+    assert report["error_kind"] == "mcp_server_disabled"
+    assert report["backend"]["reason"] == "server entry is disabled"
+    assert "dummy-review-value" not in json.dumps(report)
+
+
+def test_init_mcp_dry_run_masks_neighbor_secrets_without_corrupting_config(tmp_path, capsys):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "config.toml"
+    initial = (
+        '[mcp_servers.other.env]\n'
+        'API_KEY = "neighbor-secret-value"\n'
+        '[mcp_servers.other]\n'
+        'command = "other-server"\n'
+        'args = ["--token", "neighbor-args-secret-value"]\n'
+    )
+    config_path.write_text(initial, encoding="utf-8")
+
+    code = handle_subcommand(
+        build_parser().parse_args(
+            [
+                "init-mcp", "--client", "codex", "--workspace", str(workspace),
+                "--path", str(config_path), "--dry-run", "--json",
+            ]
+        )
+    )
+    out_json = capsys.readouterr()
+    assert code == 0
+    assert "neighbor-secret-value" not in out_json.out + out_json.err
+    assert "neighbor-args-secret-value" not in out_json.out + out_json.err
+    assert "[REDACTED]" in out_json.out
+    assert config_path.read_text(encoding="utf-8") == initial  # dry-run never writes
+
+    text_code = handle_subcommand(
+        build_parser().parse_args(
+            [
+                "init-mcp", "--client", "codex", "--workspace", str(workspace),
+                "--path", str(config_path), "--dry-run",
+            ]
+        )
+    )
+    out_text = capsys.readouterr()
+    assert text_code == 0
+    assert "neighbor-secret-value" not in out_text.out + out_text.err
+    assert "neighbor-args-secret-value" not in out_text.out + out_text.err
+    assert "[REDACTED]" in out_text.out
+
+    write_code = handle_subcommand(
+        build_parser().parse_args(
+            [
+                "init-mcp", "--client", "codex", "--workspace", str(workspace),
+                "--path", str(config_path), "--write", "--json",
+            ]
+        )
+    )
+    out_write = capsys.readouterr()
+    assert write_code == 0
+    assert "neighbor-secret-value" not in out_write.out + out_write.err
+    assert "neighbor-args-secret-value" not in out_write.out + out_write.err
+    written = config_path.read_text(encoding="utf-8")
+    assert 'API_KEY = "neighbor-secret-value"' in written  # actual write must stay usable, not masked
+    assert '"--token", "neighbor-args-secret-value"' in written
+    assert "[mcp_servers.local-coding-agent]" in written
+
+    # Successful verify with a sensitive arg masks report and text output as well.
+    lines = written.splitlines()
+    in_local = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_local = stripped == "[mcp_servers.local-coding-agent]"
+        if in_local and line.startswith("args = ["):
+            line = line.replace(
+                "args = [", 'args = ["--token", "success-secret-value", ', 1
+            )
+            # Keep the smoke verify offline: omit --profile so backend probing is explicitly skipped.
+            line = line.replace(', "--profile", "qwen3-8b-q6k"', "").replace(
+                '"--profile", "qwen3-8b-q6k", ', ""
+            )
+            lines[index] = line
+            break
+    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert "success-secret-value" in config_path.read_text(encoding="utf-8")
+    with mock.patch.object(mcp_config, "_run_mcp_handshake", return_value=_ok_handshake()):
+        ok_code = handle_subcommand(
+            build_parser().parse_args(
+                [
+                    "init-mcp", "--client", "codex", "--workspace", str(workspace),
+                    "--path", str(config_path), "--verify", "--json",
+                ]
+            )
+        )
+    out_ok = capsys.readouterr()
+    assert ok_code == 0
+    payload = json.loads(out_ok.out)
+    assert payload["ok"] is True
+    assert "success-secret-value" not in out_ok.out + out_ok.err
+    assert "[REDACTED]" in payload["args"]
 
 
 def test_verify_reads_opencode_command_array_and_substitutes_workspace(tmp_path):

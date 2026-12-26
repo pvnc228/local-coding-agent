@@ -312,18 +312,23 @@ class CandidateValidatorTests(unittest.TestCase):
                 workspace = Path(temp_dir)
                 target = workspace / "src" / "allowed.py"
                 target.parent.mkdir()
-                target.write_bytes(
-                    f"a = 1{line_ending}b = 2{line_ending}".encode("utf-8")
-                )
+                source = f"# don't change this{line_ending}a = 1{line_ending}b = 2{line_ending}"
+                target.write_bytes(source.encode("utf-8"))
                 report = validate_candidate(
                     {
                         "status": "candidate",
-                        "summary": "экранированные переводы строк",
+                        "summary": "экранированные переводы строк с апострофом в комментарии",
                         "edits": [
                             {
                                 "file": "src/allowed.py",
-                                "search": f"a = 1{search_break}b = 2",
-                                "replace": f"a = 1{search_break}b = 3",
+                                "search": (
+                                    f"# don't change this{search_break}"
+                                    f"a = 1{search_break}b = 2"
+                                ),
+                                "replace": (
+                                    f"# don't change this{search_break}"
+                                    f"a = 1{search_break}b = 3"
+                                ),
                             }
                         ],
                         "checks": [],
@@ -339,6 +344,44 @@ class CandidateValidatorTests(unittest.TestCase):
                 self.assertTrue(report.valid, report.issues)
                 self.assertIn("-b = 2\n", report.resolved_patch)
                 self.assertIn("+b = 3\n", report.resolved_patch)
+                # The apostrophe inside the comment must stay literal, and escaped line breaks decode.
+                self.assertIn("-# don't change this\n", report.resolved_patch)
+                applied, detail = apply_patch(workspace, report.resolved_patch)
+                self.assertTrue(applied, detail)
+                expected = f"# don't change this{line_ending}a = 1{line_ending}b = 3{line_ending}"
+                # Compare text with newline normalization (Git for Windows may convert LF -> CRLF),
+                # and verify the apostrophe/literal bytes survived unchanged.
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), expected.replace("\r\n", "\n")
+                )
+                raw = target.read_bytes()
+                self.assertIn(b"# don't change this", raw)
+                self.assertIn(b"a = 1", raw)
+
+    def test_edits_refuse_ambiguous_search_match(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            target = workspace / "src" / "allowed.py"
+            target.parent.mkdir()
+            original = "VALUE = 1\nVALUE = 1\n"
+            target.write_text(original, encoding="utf-8")
+            report = validate_candidate(
+                {
+                    "status": "candidate",
+                    "summary": "ambiguous edit",
+                    "edits": [
+                        {"file": "src/allowed.py", "search": "VALUE = 1\n", "replace": "VALUE = 2\n"}
+                    ],
+                    "checks": [],
+                    "risks": [],
+                },
+                TaskEnvelope(id="ambiguous", goal="edit", files=("src/allowed.py",)),
+                workspace_root=workspace,
+            )
+            self.assertFalse(report.valid)
+            self.assertEqual(report.resolved_patch, "")
+            self.assertTrue(any("ambiguous" in issue for issue in report.issues), report.issues)
+            self.assertEqual(target.read_text(encoding="utf-8"), original)
 
     def test_edits_preserve_real_backslash_sequences_in_csharp_literals(self):
         source = (

@@ -193,11 +193,20 @@ class ControllerTests(unittest.TestCase):
             }
             model = FakeModel([call, call, call])
 
-            result = Controller(model, workspace).run(task)
+            with patch.object(
+                BoundedRepositoryTools,
+                "_read_file",
+                autospec=True,
+                side_effect=BoundedRepositoryTools._read_file,
+            ) as executor:
+                result = Controller(model, workspace).run(task)
+                actual_executions = executor.call_count
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"]["kind"], "duplicate_tool_call")
         self.assertEqual(len(model.requests), 3)
+        # Separate the 3 model messages from the single real tool execution.
+        self.assertEqual(actual_executions, 1)
 
     def test_controller_fails_on_repeated_list_files_with_default_path(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -429,6 +438,115 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("финальный JSON", final_messages[-1]["content"])
         self.assertTrue(any(e.get("event") == "forced_final_turn" for e in result["audit"]))
 
+    def test_run_quality_forwards_forced_final_schema_and_preserves_budget(self):
+        from local_coding_agent.quality import run_quality
+
+        class StructuredFakeModel(FakeModel):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.response_formats = []
+                self.tools_seen = []
+
+            def chat(self, messages, *, tools=None, response_format=None):
+                self.requests.append(messages)
+                self.response_formats.append(response_format)
+                self.tools_seen.append(tools)
+                return self.responses.pop(0)
+
+        first = {
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "read_file", "arguments": {"path": "allowed.py"}}}
+                ],
+            }
+        }
+        final = {
+            "message": {
+                "role": "assistant",
+                "content": json.dumps(
+                    {"status": "candidate", "summary": "done", "patch": "", "checks": [], "risks": []}
+                ),
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("x" * 500, encoding="utf-8")
+            task = TaskEnvelope(id="schema-quality", goal="read the file", files=("allowed.py",))
+            model = StructuredFakeModel([first, final])
+            result = run_quality(
+                task, lambda _index: Controller(model, workspace, max_context_bytes=2000)
+            )
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(len(model.response_formats), 2)
+        fmt = model.response_formats[1]
+        self.assertEqual(fmt["type"], "json_schema")
+        self.assertTrue(fmt["json_schema"]["strict"])
+        self.assertEqual(
+            set(fmt["json_schema"]["schema"]["required"]),
+            {"status", "summary", "patch", "checks", "risks"},
+        )
+        self.assertEqual(model.tools_seen[1], [])
+        self.assertEqual(result["model_calls"], 2)
+        self.assertTrue(any(e.get("event") == "forced_final_turn" for e in result["audit"]))
+
+    def test_run_quality_falls_back_for_client_without_response_format_and_keeps_budget(self):
+        from local_coding_agent.quality import run_quality
+
+        class LegacyFakeModel(FakeModel):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.calls_seen = 0
+
+            def chat(self, messages, *, tools=None):
+                self.calls_seen += 1
+                self.requests.append(messages)
+                return self.responses.pop(0)
+
+        first = {
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "read_file", "arguments": {"path": "allowed.py"}}}
+                ],
+            }
+        }
+        final = {
+            "message": {
+                "role": "assistant",
+                "content": json.dumps(
+                    {"status": "candidate", "summary": "done", "patch": "", "checks": [], "risks": []}
+                ),
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("x" * 500, encoding="utf-8")
+            task = TaskEnvelope(id="schema-legacy", goal="read the file", files=("allowed.py",))
+            model = LegacyFakeModel([first, final])
+            result = run_quality(
+                task, lambda _index: Controller(model, workspace, max_context_bytes=2000)
+            )
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(model.calls_seen, 2)
+        self.assertEqual(result["model_calls"], 2)
+        self.assertTrue(any(e.get("event") == "forced_final_turn" for e in result["audit"]))
+
+    def test_tiny_context_window_refuses_when_final_turn_cannot_fit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("x = 1\n", encoding="utf-8")
+            task = TaskEnvelope(id="tiny-window", goal="read", files=("allowed.py",))
+            model = FakeModel([])
+            controller = Controller(model, workspace, max_context_bytes=10)
+            self.assertIsNone(controller._final_turn_messages(task, []))
+            result = controller.run(task)
+        self.assertEqual(result["error"]["kind"], "context_limit")
+        self.assertEqual(result["status"], "needs_context")
+        self.assertEqual(model.requests, [])
+        self.assertEqual(result["test_edits"], False)
+        self.assertEqual(result["test_files"], [])
+
     def test_forced_final_turn_requests_json_schema_response_format(self):
         class StructuredFakeModel(FakeModel):
             def __init__(self, responses):
@@ -616,6 +734,81 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result["verification"]["mode"], "scratch")
         self.assertTrue(any(e.get("event") == "candidate_validated" for e in result["audit"]))
         self.assertTrue(
+            any(e.get("event") == "early_accept_after_scratch_check" for e in result["audit"])
+        )
+
+    def test_early_accept_requires_every_targeted_check_to_pass(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "Allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+            pass_check = f'"{sys.executable}" -B -c "pass"'
+            failing_check = (
+                f'"{sys.executable}" -B -c "import sys; '
+                "sys.exit(0 if open('Allowed.py').read().strip() == 'VALUE = 3' else 1)\""
+            )
+            task = TaskEnvelope(
+                id="two-checks-second-fails",
+                goal="change value",
+                files=("Allowed.py",),
+                checks=(pass_check, failing_check),
+            )
+            patch = (
+                "diff --git a/Allowed.py b/Allowed.py\n"
+                "--- a/Allowed.py\n"
+                "+++ b/Allowed.py\n"
+                "@@ -1 +1 @@\n"
+                "-VALUE = 1\n"
+                "+VALUE = 2\n"
+            )
+            propose = {
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "function": {"name": "propose_patch", "arguments": {"patch": patch}},
+                        }
+                    ],
+                }
+            }
+            run_pass = {
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-2",
+                            "function": {
+                                "name": "run_tests",
+                                "arguments": {"command": pass_check},
+                            },
+                        }
+                    ],
+                }
+            }
+            final = {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "status": "candidate",
+                            "summary": "done",
+                            "patch": patch,
+                            "checks": [],
+                            "risks": [],
+                        }
+                    ),
+                }
+            }
+            model = FakeModel([propose, run_pass, final, final])
+            controller = Controller(model, workspace, max_repair_rounds=1)
+            result = controller.run(task, apply=True)
+            source = (workspace / "Allowed.py").read_text(encoding="utf-8")
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["error"]["kind"], "repair_budget_exhausted")
+        self.assertIsNot(result.get("applied"), True)
+        self.assertEqual(source, "VALUE = 1\n")
+        self.assertFalse(
             any(e.get("event") == "early_accept_after_scratch_check" for e in result["audit"])
         )
 
@@ -2084,3 +2277,66 @@ def test_scratch_cache_rechecks_when_workspace_inputs_change(tmp_path):
     second = controller._verify_candidate(task, patch, None, audit)
     assert second.passed is False
     assert not any(event.get("event") == "scratch_duplicate_skipped" for event in audit)
+
+
+def test_scratch_cache_rechecks_dependency_changes_and_exact_patch_bytes(tmp_path):
+    from local_coding_agent.controller._scratch import verify_in_scratch
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    counter = tmp_path / "runner_calls.txt"
+    (workspace / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    helper = workspace / "helper.py"
+    helper.write_text("EXPECTED = 2\n", encoding="utf-8")
+    (workspace / "check_runner.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        f"with Path({counter.as_posix()!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('x')\n"
+        "from value import VALUE\n"
+        "from helper import EXPECTED\n"
+        "text = Path('value.py').read_text(encoding='utf-8')\n"
+        "sys.exit(0 if VALUE == EXPECTED and text == 'VALUE = 2\\n' else 1)\n",
+        encoding="utf-8",
+    )
+    patch = "--- a/value.py\n+++ b/value.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    task = TaskEnvelope(
+        id="cache-dependency",
+        goal="change",
+        files=("value.py",),
+        checks=(f'"{sys.executable}" check_runner.py',),
+    )
+    controller = Controller(FakeModel([]), str(workspace))
+    controller._scratch_cache = {}
+
+    calls = lambda: len(counter.read_text(encoding="utf-8"))
+    first_audit = []
+    first = controller._verify_candidate(task, patch, None, first_audit)
+    assert first.passed is True and calls() == 1
+    assert not any(event.get("event") == "scratch_duplicate_skipped" for event in first_audit)
+
+    helper.write_text("EXPECTED = 3\n", encoding="utf-8")
+    dependency_audit = []
+    dependency = controller._verify_candidate(task, patch, None, dependency_audit)
+    fresh_dependency = verify_in_scratch(workspace, patch, task)
+    assert dependency.passed is False and fresh_dependency.passed is False
+    assert calls() == 3  # both repeated and fresh checks executed the real runner
+    assert not any(event.get("event") == "scratch_duplicate_skipped" for event in dependency_audit)
+
+    helper.write_text("EXPECTED = 2\n", encoding="utf-8")
+    spaced_patch = patch.replace("+VALUE = 2", "+VALUE = 2  ")
+    spaced_audit = []
+    spaced = controller._verify_candidate(task, spaced_patch, None, spaced_audit)
+    fresh_spaced = verify_in_scratch(workspace, spaced_patch, task)
+    assert spaced.passed is False and fresh_spaced.passed is False
+    assert calls() == 5
+    assert not any(event.get("event") == "scratch_duplicate_skipped" for event in spaced_audit)
+
+    # Identical workspace inputs and exact patch bytes may reuse the first passed verdict.
+    # The runner counter lives outside the workspace, so it does not invalidate the fingerprint.
+    helper.write_text("EXPECTED = 2\n", encoding="utf-8")
+    reused_audit = []
+    reused = controller._verify_candidate(task, patch, None, reused_audit)
+    assert reused.passed is True
+    assert any(event.get("event") == "scratch_duplicate_skipped" for event in reused_audit)
+    assert calls() == 5

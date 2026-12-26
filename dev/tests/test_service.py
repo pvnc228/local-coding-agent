@@ -581,6 +581,9 @@ class DelegationServiceApplyTests(unittest.TestCase):
         self.assertEqual(content, "VALUE = 1\n# host edit\n")
 
     def test_persisted_idempotency_keeps_snapshot_freshness(self):
+        import sys
+
+        command = f'"{sys.executable}" -B -c "pass"'
         with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as store_dir:
             workspace = Path(temp_dir)
             target = workspace / "value.py"
@@ -590,7 +593,7 @@ class DelegationServiceApplyTests(unittest.TestCase):
                 model_factory=lambda profile: FakeModel(self._candidate()),
                 idempotency_dir=store_dir,
             )
-            first_service.delegate("caller-a", self._request())
+            first_service.delegate("caller-a", self._request(checks=(command,)))
 
             target.write_text("VALUE = 1\n# changed\n", encoding="utf-8")
             second_service = DelegationService(
@@ -599,8 +602,14 @@ class DelegationServiceApplyTests(unittest.TestCase):
                 idempotency_dir=store_dir,
             )
             preview = second_service.proposal_preview("caller-a", "fixture", "request-1")
+            applied = second_service.apply("caller-a", "fixture", "request-1")
+            content_after = target.read_text(encoding="utf-8")
 
         self.assertEqual(preview["freshness"], "stale")
+        self.assertEqual(applied["status"], "failed")
+        self.assertEqual(applied["error"]["kind"], "stale_workspace")
+        self.assertEqual(applied["outcome"], "unchanged")
+        self.assertEqual(content_after, "VALUE = 1\n# changed\n")
 
     def test_apply_serializes_mutation_pipeline_per_workspace(self):
         import sys
@@ -706,6 +715,239 @@ class DelegationServiceApplyTests(unittest.TestCase):
 
             self.assertEqual(recorded_messages[0]["role"], "system")
             self.assertEqual(recorded_messages[0]["content"], "Specialized System Contract")
+
+
+def test_delegate_snapshots_only_after_preflight_accepts(tmp_path):
+    import local_coding_agent.service as service_module
+
+    for name in ("one.py", "two.py", "three.py"):
+        (tmp_path / name).write_text("VALUE = 1\n", encoding="utf-8")
+    service = DelegationService(
+        {"fixture": tmp_path},
+        model_factory=lambda profile: FakeModel({}),
+        preflight_budget=TaskBudget(max_files=2),
+    )
+    task = TaskEnvelope(id="t", goal="update", files=("one.py", "two.py", "three.py"))
+    request = DelegationRequest(
+        request_id="preflight-snapshot", workspace_ref="fixture", model_profile="qwen2.5-1.5b", task=task
+    )
+    with patch.object(service_module, "files_snapshot", wraps=service_module.files_snapshot) as snapshot:
+        result = service.delegate("caller", request)
+    assert result["status"] == "failed" and result["error"]["kind"] == "preflight_rejected"
+    assert snapshot.call_count == 0
+    preview = service.proposal_preview("caller", "fixture", "preflight-snapshot")
+    assert preview["status"] == "failed"
+
+
+def test_snapshot_failure_completes_reservation_and_notifies_waiters(tmp_path):
+    import local_coding_agent.service as service_module
+
+    (tmp_path / "allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+    model = FakeModel(
+        {
+            "message": {
+                "role": "assistant",
+                "content": json.dumps(
+                    {"status": "candidate", "summary": "ok", "patch": "", "checks": [], "risks": []}
+                ),
+            }
+        }
+    )
+    service = DelegationService(
+        {"fixture": tmp_path}, model_factory=lambda profile: model, max_cached_results=1
+    )
+    original = service_module.files_snapshot
+    entered, release = Event(), Event()
+    state = {"fail_once": True}
+
+    def flaky_snapshot(workspace, names):
+        if state["fail_once"]:
+            state["fail_once"] = False
+            entered.set()
+            release.wait(timeout=5)
+            raise OSError("synthetic snapshot failure")
+        return original(workspace, names)
+
+    task = TaskEnvelope(id="t", goal="update", files=("allowed.py",))
+    first_request = DelegationRequest(
+        request_id="D", workspace_ref="fixture", model_profile="qwen2.5-1.5b", task=task
+    )
+    waiter_request = replace(first_request)
+    first_completion, waiter_completion = Event(), Event()
+    results: dict[str, dict] = {}
+
+    def run_first():
+        results["first"] = service.delegate(
+            "caller", first_request, completion_event=first_completion
+        )
+
+    def run_waiter():
+        results["waiter"] = service.delegate(
+            "caller", waiter_request, completion_event=waiter_completion
+        )
+
+    with patch.object(service_module, "files_snapshot", side_effect=flaky_snapshot):
+        first = Thread(target=run_first, daemon=True)
+        waiter = Thread(target=run_waiter, daemon=True)
+        first.start()
+        assert entered.wait(timeout=3)
+        waiter.start()
+        # The duplicate request is parked on the active reservation instead of creating a second owner.
+        import time as _time
+
+        _time.sleep(0.1)
+        assert "waiter" not in results
+        release.set()
+        first.join(timeout=5)
+        waiter.join(timeout=5)
+        assert not first.is_alive() and not waiter.is_alive()
+
+    assert results["first"]["status"] == "failed"
+    assert results["first"]["error"]["kind"] == "controller_error"
+    assert results["waiter"]["status"] == "failed"
+    assert model.calls == 0
+    assert first_completion.is_set() and waiter_completion.is_set()
+    preview = service.proposal_preview("caller", "fixture", "D")
+    assert preview["status"] == "failed"
+    assert preview["request_id"] == "D"
+
+    follow_up = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="E", workspace_ref="fixture", model_profile="qwen2.5-1.5b", task=task
+        ),
+    )
+    assert follow_up["status"] == "accepted", follow_up
+    assert service.proposal_preview("caller", "fixture", "E")["status"] == "accepted"
+
+
+def test_preview_version_changes_after_eviction_and_old_confirmation_is_rejected(tmp_path):
+    import sys
+
+    target = tmp_path / "value.py"
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+    check = f'"{sys.executable}" -B -c "pass"'
+    model = FakeModel(None)
+
+    def patch_with(secret: str) -> dict:
+        return {
+            "message": {
+                "role": "assistant",
+                "content": json.dumps(
+                    {
+                        "status": "candidate",
+                        "summary": "change value",
+                        "patch": (
+                            "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+                            "@@ -1 +1 @@\n-VALUE = 1\n"
+                            f'+PASSWORD = "{secret}"\n'
+                        ),
+                        "checks": [],
+                        "risks": [],
+                    }
+                ),
+            }
+        }
+
+    service = DelegationService(
+        {"fixture": tmp_path}, model_factory=lambda profile: model, max_cached_results=1
+    )
+
+    def delegate(key: str, secret: str) -> dict:
+        model.response = patch_with(secret)
+        return service.delegate(
+            "caller",
+            DelegationRequest(
+                request_id=key,
+                workspace_ref="fixture",
+                model_profile="qwen2.5-1.5b",
+                task=TaskEnvelope(id=key, goal="update", files=("value.py",), checks=(check,)),
+            ),
+        )
+
+    assert delegate("A", "alpha-example")["status"] == "accepted"
+    first = service.proposal_preview("caller", "fixture", "A")
+    assert delegate("B", "third-example")["status"] == "accepted"
+    assert delegate("A", "bravo-example")["status"] == "accepted"
+    second = service.proposal_preview("caller", "fixture", "A")
+    assert first["patch_masked"] and second["patch_masked"]
+    assert first["patch"] == second["patch"]  # masked display is identical
+    assert "alpha-example" not in json.dumps(first) and "bravo-example" not in json.dumps(second)
+    assert first["version"] != second["version"]
+
+    stale = service.apply("caller", "fixture", "A", expected_version=first["version"])
+    assert stale["status"] == "failed" and stale["error"]["kind"] == "apply_confirmation_mismatch"
+    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert "bravo-example" not in json.dumps(stale)
+
+    applied = service.apply("caller", "fixture", "A", expected_version=second["version"])
+    assert applied["applied"] is True, applied
+    assert target.read_text(encoding="utf-8") == 'PASSWORD = "bravo-example"\n'
+
+
+def test_service_delegate_forwards_forced_final_schema_through_quality_wrapper(tmp_path, monkeypatch):
+    from local_coding_agent.controller import Controller as RealController
+    import local_coding_agent.service as service_module
+
+    (tmp_path / "allowed.py").write_text("x" * 500, encoding="utf-8")
+
+    class StructuredModel:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.response_formats = []
+            self.tools_seen = []
+
+        def chat(self, messages, *, tools=None, response_format=None):
+            self.response_formats.append(response_format)
+            self.tools_seen.append(tools)
+            return self.responses.pop(0)
+
+    model = StructuredModel(
+        [
+            {
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"function": {"name": "read_file", "arguments": {"path": "allowed.py"}}}
+                    ],
+                }
+            },
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"status": "candidate", "summary": "done", "patch": "", "checks": [], "risks": []}
+                    ),
+                }
+            },
+        ]
+    )
+
+    def controller_factory(client, workspace, **kwargs):
+        return RealController(client, workspace, max_context_bytes=2000, **kwargs)
+
+    monkeypatch.setattr(service_module, "Controller", controller_factory)
+    service = DelegationService({"fixture": tmp_path}, model_factory=lambda profile: model)
+    result = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="service-schema",
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(id="schema", goal="read the file", files=("allowed.py",)),
+        ),
+    )
+    assert result["status"] == "accepted", result
+    assert result["model_calls"] == 2
+    assert len(model.response_formats) == 2
+    assert model.response_formats[0] is None
+    schema = model.response_formats[1]
+    assert schema["type"] == "json_schema"
+    assert schema["json_schema"]["name"] == "final_result"
+    assert set(schema["json_schema"]["schema"]["required"]) == {
+        "status", "summary", "patch", "checks", "risks"
+    }
+    assert model.tools_seen[1] == []
 
 
 if __name__ == "__main__":

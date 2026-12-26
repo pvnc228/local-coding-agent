@@ -12,6 +12,115 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .redaction import REDACTED, is_sensitive_key, redact_data, redact_text
+
+
+def _is_sensitive_flag(token: str) -> bool:
+    if not token.startswith("-"):
+        return False
+    name = token.lstrip("-").replace("_", "-")
+    return bool(name) and is_sensitive_key(name)
+
+
+def mask_sensitive_args(args: Any) -> Any:
+    """Mask values following sensitive CLI flags without touching the source list."""
+    if not isinstance(args, (list, tuple)):
+        return args
+    masked: list[str] = []
+    hide_next = False
+    for item in args:
+        text = str(item)
+        if hide_next:
+            masked.append(REDACTED)
+            hide_next = False
+            continue
+        if text.startswith("-"):
+            if "=" in text:
+                flag, _value = text.split("=", 1)
+                if _is_sensitive_flag(flag):
+                    masked.append(f"{flag}={REDACTED}")
+                    continue
+            if _is_sensitive_flag(text):
+                masked.append(text)
+                hide_next = True
+                continue
+        redacted, _ = redact_text(text)
+        masked.append(redacted)
+    return masked
+
+
+def _sensitive_arg_values(args: Any) -> list[str]:
+    if not isinstance(args, (list, tuple)):
+        return []
+    values: list[str] = []
+    hide_next = False
+    for item in args:
+        text = str(item)
+        if hide_next:
+            if len(text) >= 2:
+                values.append(text)
+            hide_next = False
+            continue
+        if text.startswith("-"):
+            if "=" in text:
+                flag, value = text.split("=", 1)
+                if _is_sensitive_flag(flag) and len(value) >= 2:
+                    values.append(value)
+                    continue
+            if _is_sensitive_flag(text):
+                hide_next = True
+    return values
+
+
+_FLAG_VALUE_RE = re.compile(
+    r"""(?P<flag>["']?--[A-Za-z0-9_-]+["']?)(?P<sep>\s*[,=]\s*|\s+)"""
+    r"""(?P<quote>["']?)(?P<value>[^\s,"'\]]+)(?P=quote)"""
+)
+
+
+def _mask_flag_values_in_text(text: str) -> str:
+    def sub(match: re.Match[str]) -> str:
+        flag = match.group("flag").strip("\"'")
+        if not _is_sensitive_flag(flag):
+            return match.group(0)
+        quote = match.group("quote")
+        return f"{match.group('flag')}{match.group('sep')}{quote}{REDACTED}{quote}"
+
+    return _FLAG_VALUE_RE.sub(sub, text)
+
+
+def _sanitize_diagnostic_text(text: Any, args: Any = ()) -> str:
+    rendered = redact_text(str(text))[0]
+    for value in _sensitive_arg_values(args):
+        rendered = rendered.replace(value, REDACTED)
+    return _mask_flag_values_in_text(rendered)
+
+
+def sanitize_mcp_display(value: Any) -> Any:
+    """Return a secret-free copy of MCP config/report data for display only."""
+    if isinstance(value, str):
+        return _sanitize_diagnostic_text(value)
+    redacted, _ = redact_data(value)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, item in list(node.items()):
+                if key in ("args", "command") and isinstance(item, list):
+                    node[key] = mask_sensitive_args(item)
+                elif isinstance(item, str):
+                    node[key] = _mask_flag_values_in_text(item)
+                else:
+                    walk(item)
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                if isinstance(item, str):
+                    node[index] = _mask_flag_values_in_text(item)
+                else:
+                    walk(item)
+
+    walk(redacted)
+    return redacted
+
 
 _CODEX_CLIENTS = frozenset(
     {
@@ -676,6 +785,7 @@ def _configured_entry(client: str, path: Path, server_name: str, workspace: Path
         args = entry.get("args", [])
         env = entry.get("env")
         configured_cwd = entry.get("cwd")
+        disabled = entry.get("enabled") is False or entry.get("disabled") is True
     else:
         data = _read_json_config(path)
         client_norm = client.lower().strip()
@@ -693,6 +803,7 @@ def _configured_entry(client: str, path: Path, server_name: str, workspace: Path
             args = entry.get("args", [])
         env = entry.get("env", entry.get("environment"))
         configured_cwd = entry.get("cwd")
+        disabled = entry.get("enabled") is False or entry.get("disabled") is True
 
     if isinstance(command, list):
         args = [str(item) for item in command[1:]]
@@ -715,7 +826,13 @@ def _configured_entry(client: str, path: Path, server_name: str, workspace: Path
         cwd = (configured if configured.is_absolute() else workspace / configured).resolve()
     else:
         cwd = workspace.resolve()
-    return {"command": _substitute_workspace(command, workspace), "args": normalized_args, "env": normalized_env, "cwd": cwd}
+    return {
+        "command": _substitute_workspace(command, workspace),
+        "args": normalized_args,
+        "env": normalized_env,
+        "cwd": cwd,
+        "disabled": disabled,
+    }
 
 
 async def _run_mcp_handshake(
@@ -938,21 +1055,48 @@ def _verify_mcp_client(
         })
         return report
 
+    raw_args = entry["args"]
     report.update({
-        "command": entry["command"],
-        "args": entry["args"],
+        "command": _sanitize_diagnostic_text(entry["command"], raw_args),
+        "args": mask_sensitive_args(raw_args),
         "cwd": str(entry["cwd"]),
         "stages": [{"stage": "config", "status": "ok", "detail": str(path)}],
     })
+    if entry.get("disabled"):
+        message = f"MCP server entry {server_name!r} is disabled in {path}"
+        report.update({
+            "status": "disabled",
+            "ok": False,
+            "stage": "disabled",
+            "disabled": True,
+            "error": message,
+            "error_kind": "mcp_server_disabled",
+            "hint": (
+                "Enable this MCP server entry (for example enabled=true) in the client config, "
+                "then run verify again. The disabled server was not launched."
+            ),
+            "backend": {"status": "skipped", "reason": "server entry is disabled"},
+        })
+        report["stages"].extend([
+            {"stage": "disabled", "status": "warning", "detail": "server entry is disabled; server was not launched"},
+            {"stage": "backend", "status": "skipped", "detail": "backend check skipped because the server entry is disabled"},
+        ])
+        return report
     try:
-        handshake = asyncio.run(_run_mcp_handshake(entry["command"], entry["args"], entry["cwd"], entry["env"], timeout))
+        handshake = asyncio.run(_run_mcp_handshake(entry["command"], raw_args, entry["cwd"], entry["env"], timeout))
     except Exception as error:  # e.g. mcp SDK unavailable or an event loop ownership error
         message = _exception_message(error)
         handshake = {"ok": False, "stage": "spawn", "error": message, "exception_type": type(error).__name__, "stages": []}
-    report["stages"].extend(handshake.get("stages") or [])
+    for stage_entry in handshake.get("stages") or []:
+        if isinstance(stage_entry, dict):
+            stage_entry = dict(stage_entry)
+            for field in ("detail", "error"):
+                if field in stage_entry:
+                    stage_entry[field] = _sanitize_diagnostic_text(stage_entry[field], raw_args)
+            report["stages"].append(stage_entry)
     if not handshake.get("ok"):
         stage = handshake.get("stage", "spawn")
-        error_text = handshake.get("error", "MCP handshake failed")
+        error_text = _sanitize_diagnostic_text(handshake.get("error", "MCP handshake failed"), raw_args)
         kinds = {"spawn": "mcp_spawn_failed", "initialize": "mcp_initialize_failed", "tools/list": "mcp_tools_list_failed"}
         kind = kinds.get(stage, "mcp_handshake_failed")
         if handshake.get("exception_type") in ("FileNotFoundError", "ModuleNotFoundError", "ImportError"):

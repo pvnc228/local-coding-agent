@@ -10,7 +10,12 @@ from pathlib import Path
 
 from ..benchmark import run_benchmark, write_artifact
 from ..doctor import diagnose_environment
-from ..mcp_config import integrate_mcp_config, resolve_mcp_backend, verify_mcp_config
+from ..mcp_config import (
+    integrate_mcp_config,
+    resolve_mcp_backend,
+    sanitize_mcp_display,
+    verify_mcp_config,
+)
 from ..memory import ModelMemoryManager
 from ..mode_router import build_mode_router, classify_fast, classify_mode
 from ..ollama_adapter import (
@@ -543,10 +548,11 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
             gguf=getattr(args, "gguf", None),
         )
     except ValueError as error:
+        message = sanitize_mcp_display(str(error))
         if getattr(args, "json", False):
-            print(json.dumps({"status": "failed", "error": {"kind": "input", "message": str(error)}}, ensure_ascii=False, indent=2))
+            print(json.dumps({"status": "failed", "error": {"kind": "input", "message": message}}, ensure_ascii=False, indent=2))
         else:
-            print(f"[ERROR] {error}", file=sys.stderr)
+            print(f"[ERROR] {message}", file=sys.stderr)
         return 1
 
     def _verify() -> int:
@@ -555,10 +561,11 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
             workspace=args.workspace,
             target_path=args.path,
         )
+        display = sanitize_mcp_display(report)
         if getattr(args, "json", False):
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+            print(json.dumps(display, ensure_ascii=False, indent=2))
         else:
-            print(_render_mcp_verify_report(report))
+            print(_render_mcp_verify_report(display))
         return 0 if report.get("ok") else 1
 
     if getattr(args, "verify", False) and not args.write:
@@ -579,10 +586,11 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
         model_alias=emit_alias,
     )
     failed = False
+    display = sanitize_mcp_display(res)
     if "results" in res:
         if not getattr(args, "json", False):
             print(f"--- Multi-Client MCP Configuration ({'Preview' if dry_run else 'Write'}) ---")
-            for sub_res in res["results"]:
+            for sub_res in display["results"]:
                 if sub_res.get("status") == "failed":
                     print(f"[ERROR] {sub_res['client']}: {sub_res['error']}", file=sys.stderr)
                     failed = True
@@ -597,18 +605,18 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
         if res.get("status") == "failed":
             failed = True
             if not getattr(args, "json", False):
-                print(f"[ERROR] {res['error']}", file=sys.stderr)
+                print(f"[ERROR] {display['error']}", file=sys.stderr)
         elif not getattr(args, "json", False):
             if dry_run:
                 print(f"--- MCP Configuration Preview ({args.client}) ---")
-                print(f"Target Path: {res['path']}")
-                config = res["config"]
+                print(f"Target Path: {display['path']}")
+                config = display["config"]
                 print(config if isinstance(config, str) else json.dumps(config, indent=2, ensure_ascii=False))
                 print("\nUse --write to automatically merge this config into the file.")
             else:
                 print(f"[OK] Successfully integrated MCP server into: {res['path']}")
     if getattr(args, "json", False) and (failed or not getattr(args, "verify", False)):
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print(json.dumps(display, ensure_ascii=False, indent=2))
     if failed:
         return 1
     if getattr(args, "verify", False):

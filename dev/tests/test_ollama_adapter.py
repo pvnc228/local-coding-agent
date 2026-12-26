@@ -470,6 +470,170 @@ class OllamaClientTests(unittest.TestCase):
         self.assertNotEqual(timeout, 7)
 
 
+    def test_run_quality_forced_final_schema_reaches_ollama_payload(self):
+        import tempfile
+        from pathlib import Path
+
+        from local_coding_agent.controller import Controller
+        from local_coding_agent.quality import run_quality
+        from local_coding_agent.task import TaskEnvelope
+
+        first = json.dumps(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "read_file", "arguments": {"path": "allowed.py"}}}
+                    ],
+                },
+                "done": True,
+            }
+        ).encode("utf-8")
+        final = json.dumps(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "status": "candidate",
+                            "summary": "done",
+                            "patch": "",
+                            "checks": [],
+                            "risks": [],
+                        }
+                    ),
+                },
+                "done": True,
+            }
+        ).encode("utf-8")
+        transport = FakeTransport([(200, first), (200, final)])
+        client = OllamaClient(self.profile, transport=transport)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("x" * 500, encoding="utf-8")
+            task = TaskEnvelope(id="ollama-schema", goal="read the file", files=("allowed.py",))
+            result = run_quality(
+                task, lambda _index: Controller(client, workspace, max_context_bytes=2000)
+            )
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["model_calls"], 2)
+        self.assertEqual(len(transport.requests), 2)
+        final_payload = json.loads(transport.requests[1]["body"].decode("utf-8"))
+        self.assertEqual(final_payload["tools"], [])
+        self.assertEqual(final_payload["format"]["type"], "object")
+        self.assertEqual(
+            set(final_payload["format"]["required"]),
+            {"status", "summary", "patch", "checks", "risks"},
+        )
+        self.assertEqual(final_payload["model"], "qwen2.5:1.5b")
+
+    def test_profile_controller_and_payload_agree_on_diagnostic_kind_stage_and_hint(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from local_coding_agent.controller import Controller
+        from local_coding_agent.doctor import check_profile_backend
+        from local_coding_agent.task import TaskEnvelope
+
+        profile = ModelProfile(
+            name="diag",
+            model="alias-x",
+            endpoint="http://127.0.0.1:8080",
+            provider="openai",
+        )
+        cases = [
+            (OllamaError("connection refused", kind="transport"), "backend_offline"),
+            (OllamaError("request timed out", kind="timeout"), "backend_timeout"),
+            (OllamaError("bad json", kind="invalid_json"), "protocol_error"),
+            (OllamaError("wrong route", kind="http", status_code=404), "endpoint_mismatch"),
+            (OllamaError("server exploded", kind="http", status_code=500), "backend_error"),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+            task = TaskEnvelope(id="diag", goal="read", files=("allowed.py",))
+            for error, expected_kind in cases:
+                with self.subTest(kind=expected_kind):
+                    from local_coding_agent.ollama_adapter import backend_error_payload, classify_diagnostic_error
+
+                    diagnosis = classify_diagnostic_error(error, profile=profile, stage="endpoint")
+                    payload = backend_error_payload(error, profile=profile)
+                    self.assertEqual(payload["error"]["kind"], expected_kind)
+
+                    class ErrorModel:
+                        def __init__(self):
+                            self.profile = profile
+
+                        def chat(self, messages, *, tools=None, **kwargs):
+                            raise error
+
+                    result = Controller(ErrorModel(), workspace).run(task)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["error"]["kind"], expected_kind)
+                    with mock.patch("local_coding_agent.doctor.build_client") as build_client:
+                        build_client.return_value.available_models.side_effect = error
+                        checks, _ = check_profile_backend(profile, probe_tools=False)
+                    backend_check = checks[0]
+                    self.assertEqual(backend_check.details["error_kind"], expected_kind)
+
+                    self.assertEqual(result["error"]["kind"], diagnosis["kind"])
+                    self.assertEqual(result["error"]["stage"], diagnosis["stage"])
+                    self.assertEqual(result["error"]["hint"], diagnosis["hint"])
+                    self.assertEqual(payload["error"]["kind"], diagnosis["kind"])
+                    self.assertEqual(payload["error"]["stage"], diagnosis["stage"])
+                    self.assertEqual(payload["error"]["hint"], diagnosis["hint"])
+                    self.assertEqual(backend_check.details["hint"], diagnosis["hint"])
+                    self.assertEqual(backend_check.details["stage"], diagnosis["stage"])
+                    for failure in (result["error"], payload["error"]):
+                        self.assertIn("hint", failure)
+                        self.assertIn("stage", failure)
+
+    def test_context_overflow_keeps_forced_final_recovery(self):
+        import tempfile
+        from pathlib import Path
+
+        from local_coding_agent.controller import Controller
+        from local_coding_agent.task import TaskEnvelope
+
+        class OverflowThenFinal:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, messages, *, tools=None, response_format=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OllamaError(
+                        "exceed_context_size_error: prompt (5000 tokens) exceeds the available context size (4096)",
+                        kind="http",
+                        status_code=400,
+                    )
+                return {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "status": "candidate",
+                                "summary": "done",
+                                "patch": "",
+                                "checks": [],
+                                "risks": [],
+                            }
+                        ),
+                    }
+                }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir)
+            (workspace / "allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+            task = TaskEnvelope(id="overflow", goal="read", files=("allowed.py",))
+            model = OverflowThenFinal()
+            result = Controller(model, workspace).run(task)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(model.calls, 2)
+        self.assertTrue(any(e.get("event") == "forced_final_turn" for e in result["audit"]))
+
     def test_diagnostic_classifier_covers_runtime_endpoint_alias_and_protocol(self):
         from local_coding_agent.ollama_adapter import (
             BACKEND_OFFLINE_HINT,
@@ -520,8 +684,33 @@ class OllamaClientTests(unittest.TestCase):
         self.assertIn("other-model", missing["message"])
         self.assertIsNotNone(missing["hint"])
 
-        native = classify_model_response({"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}})
+        native = classify_model_response(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "1",
+                            "function": {"name": "ping", "arguments": '{"ok": true}'},
+                        }
+                    ],
+                }
+            }
+        )
         self.assertEqual(native["kind"], "native_tool_call")
+        malformed = classify_model_response(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "1", "function": {"name": "ping", "arguments": "{broken"}}],
+                }
+            }
+        )
+        self.assertEqual(malformed["kind"], "protocol_error")
+        self.assertEqual(malformed["stage"], "tool_call")
+        self.assertIsNotNone(malformed["hint"])
         text = classify_model_response({"message": {"role": "assistant", "content": "I would edit the file"}})
         self.assertEqual(text["kind"], "text_response_instead_of_tool_call")
         self.assertIsNotNone(text["hint"])

@@ -9,7 +9,7 @@ from typing import Any, Iterable, Mapping
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
 from ..semantic_linter import lint_patch_in_memory
 from ..task import TaskEnvelope
-from ..test_policy import annotate_test_edits, test_edit_issues
+from ..test_policy import annotate_test_edits, check_target_issues, test_edit_issues
 from ..validators import (
     _normalize_task_path,
     _unsafe_link_component,
@@ -209,6 +209,9 @@ def mediated_apply(
     test_issues = test_edit_issues(task, changed)
     if test_issues:
         return _fail("test_edits_not_allowed", "; ".join(test_issues))
+    target_issues = check_target_issues(task, changed)
+    if target_issues:
+        return _fail("check_target_not_allowed", "; ".join(target_issues))
 
     if expected_snapshot is not None:
         current = files_snapshot(workspace, expected_snapshot)

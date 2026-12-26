@@ -1,7 +1,7 @@
 {
   "name": "patch_and_edits_tool_error",
-  "description": "propose_patch with both patch and edits is rejected with a structured ERR_DUAL_FORMAT prescription; the model can continue.",
-  "source": "canonical S33 dual-field tool error",
+  "description": "propose_patch with both patch and edits is rejected with a structured ERR_DUAL_FORMAT prescription; the model can continue and the accepted answer carries no patch.",
+  "source": "synthetic fixture",
   "tags": ["dual_patch_edits", "tool_policy_error"],
   "task": {
     "id": "replay-dual-patch-edits",
@@ -40,8 +40,15 @@
   "expected": {
     "status": "accepted",
     "model_calls": 2,
+    "patch_equals": "",
+    "changed_files": [],
+    "validation_valid": true,
     "audit_events_include": ["tool_policy_error"],
     "audit_counts": {"tool_policy_error": 1},
-    "messages_include": ["ERR_DUAL_FORMAT", "not both"]
+    "scratch_runs": 0,
+    "executor_calls": {"propose_patch": 1},
+    "turn_messages": [
+      {"turn": 2, "role": "tool", "tool_name": "propose_patch", "contains": ["ERR_DUAL_FORMAT", "not both"]}
+    ]
   }
 }

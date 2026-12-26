@@ -35,9 +35,9 @@
     {"tool": "list_files", "arguments": {"path": "missing-dir"}, "error_contains": "directory does not exist"}
   ],
   "edits_missing_fields": [
-    {"arguments": {"edits": [{"file": "src/allowed.py", "search": "VALUE = 42\n"}]}, "result_error_contains": "replace"},
-    {"arguments": {"edits": [{"file": "src/allowed.py", "replace": "VALUE = 43\n"}]}, "result_error_contains": "search"},
-    {"arguments": {"edits": [{"search": "VALUE = 42\n", "replace": "VALUE = 43\n"}]}, "result_error_contains": "file"}
+    {"arguments": {"edits": [{"file": "src/allowed.py", "search": "VALUE = 42\n"}]}, "result_error_equals": "propose_patch rejected: edit replace must be a string"},
+    {"arguments": {"edits": [{"file": "src/allowed.py", "replace": "VALUE = 43\n"}]}, "result_error_equals": "propose_patch rejected: edit search must be a non-empty string"},
+    {"arguments": {"edits": [{"search": "VALUE = 42\n", "replace": "VALUE = 43\n"}]}, "result_error_equals": "propose_patch rejected: edit file must be a non-empty string"}
   ],
   "truncated_json_calls": [
     {
@@ -57,7 +57,7 @@
     }
   ],
   "helper_outside_allowlist": [
-    {"query": "HelperTask", "paths": ["src"]},
-    {"query": "HelperTask", "paths": ["src/Helpers.cs"]}
+    {"query": "helper_value", "paths": ["src"]},
+    {"query": "helper_value", "paths": ["src/secret_helper.py"]}
   ]
 }

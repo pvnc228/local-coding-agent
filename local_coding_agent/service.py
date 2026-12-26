@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from threading import Event, RLock
 from typing import Any, Callable, Mapping
@@ -93,6 +93,7 @@ class _CachedResult:
     request: DelegationRequest | None = None
     snapshot: dict[str, str | None] | None = None
     request_redacted: bool = False
+    version: str = field(default_factory=lambda: os.urandom(16).hex())
 
 
 class DelegationService:
@@ -204,8 +205,8 @@ class DelegationService:
                 return copy.deepcopy(self._normalize_result(cached.result))
 
             result: dict[str, Any] | None = None
-            workspace = self._workspaces.get(request.workspace_ref)
-            snapshot = files_snapshot(workspace, request.task.files) if workspace is not None else None
+            snapshot: dict[str, str | None] | None = None
+            snapshot_holder: dict[str, Any] = {}
             started_ns = time.monotonic_ns()
             try:
                 try:
@@ -214,6 +215,7 @@ class DelegationService:
                         cancel_event=cancel_event,
                         completion_event=completion_event,
                         controller_started=controller_started,
+                        snapshot_holder=snapshot_holder,
                     )
                 except Exception as error:
                     safe_error, _ = redact_text(str(error))
@@ -223,6 +225,7 @@ class DelegationService:
                     )
                     result = self._policy_failure("controller_error", f"controller execution failed: {error}")
             finally:
+                snapshot = snapshot_holder.get("snapshot")
                 if result is None:
                     result = self._policy_failure("interrupted", "controller execution interrupted")
                 normalized = self._normalize_result(result)
@@ -241,13 +244,18 @@ class DelegationService:
                     for reference in evicted:
                         if reference != request.workspace_ref:
                             self._save_persisted_locked(reference)
-                self._mirror_desktop_task(request, normalized)
+                self._mirror_desktop_task(request, normalized, snapshot)
             return copy.deepcopy(normalized)
         finally:
             if completion_event is not None and not controller_started.is_set():
                 completion_event.set()
 
-    def _mirror_desktop_task(self, request: DelegationRequest, result: Mapping[str, Any]) -> None:
+    def _mirror_desktop_task(
+        self,
+        request: DelegationRequest,
+        result: Mapping[str, Any],
+        snapshot: Mapping[str, str | None] | None = None,
+    ) -> None:
         """Surface a completed delegation in the desktop task panel.
 
         The desktop harness polls ``<workspace>/.local_agent_tasks.json``; MCP /
@@ -275,22 +283,37 @@ class DelegationService:
             error = result.get("error") or ""
             if isinstance(error, dict):
                 error = error.get("message", "")
+            raw_patch = str(result.get("patch") or "")
+            raw_checks = list(request.task.checks)
+            raw_goal = request.task.goal
             record = {
                 "id": request.request_id,
                 "goal": request.task.goal,
                 "files": list(request.task.files),
-                "checks": list(request.task.checks),
+                "checks": raw_checks,
                 "profile": request.model_profile,
                 "status": status,
                 "created_at": time.time(),
                 "started_at": time.time(),
                 "finished_at": time.time(),
                 "summary": str(result.get("summary") or ""),
-                "patch": str(result.get("patch") or ""),
+                "patch": raw_patch,
                 "checks_results": result.get("checks") if isinstance(result.get("checks"), list) else [],
                 "error": str(error),
+                "test_edits": result.get("test_edits") is True,
+                "test_files": [
+                    str(name) for name in (result.get("test_files") or []) if isinstance(name, str) and name
+                ],
+                "allow_test_edits": bool(request.task.allow_test_edits),
+                "test_files_policy": list(request.task.test_files),
             }
             record, redacted = redact_data(record)
+            # The journal keeps only the masked display copy; Apply/retry refuse
+            # records whose patch or commands were masked instead of replaying them.
+            record["patch_masked"] = record.get("patch") != raw_patch
+            record["checks_redacted"] = record.get("checks") != raw_checks
+            record["goal_redacted"] = record.get("goal") != raw_goal
+            record["snapshot"] = dict(snapshot) if snapshot is not None else None
             if redacted:
                 record["redacted_secrets"] = redacted
             tasks = [t for t in tasks if t.get("id") != record["id"]]
@@ -306,6 +329,7 @@ class DelegationService:
         cancel_event: Event | None = None,
         completion_event: Event | None = None,
         controller_started: Event | None = None,
+        snapshot_holder: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         workspace = self._workspaces.get(request.workspace_ref)
         if workspace is None:
@@ -326,6 +350,8 @@ class DelegationService:
                 "unknown_model_profile",
                 f"model_profile is not allowlisted: {request.model_profile!r}",
             )
+        if snapshot_holder is not None:
+            snapshot_holder["snapshot"] = files_snapshot(workspace, request.task.files)
         # apply is intentionally absent: direct delegation always remains a proposal.
         if controller_started is not None:
             controller_started.set()
@@ -345,6 +371,7 @@ class DelegationService:
         request_id: str,
         *,
         cancel_event: Event | None = None,
+        expected_version: str | None = None,
     ) -> dict[str, Any]:
         """Apply a previously stored terminal proposal to its workspace.
 
@@ -361,8 +388,14 @@ class DelegationService:
         cache_key = (caller_id, workspace_ref, request_id)
         with self._cache_lock:
             record = self._cache.get(cache_key)
-        if record is None:
-            return apply_failure("unknown_proposal", "proposal is unknown for this caller/workspace", audit)
+            if record is None:
+                return apply_failure("unknown_proposal", "proposal is unknown for this caller/workspace", audit)
+            if expected_version is not None and record.version != expected_version:
+                return apply_failure(
+                    "apply_confirmation_mismatch",
+                    "proposal version changed after confirmation; request a new confirmation",
+                    audit,
+                )
         assert record.request is not None
         request = record.request
         record.completed.wait()
@@ -453,6 +486,7 @@ class DelegationService:
             "status": proposal.get("status"),
             "request_id": request_id,
             "workspace_ref": workspace_ref,
+            "version": record.version,
             "summary": proposal.get("summary", ""),
             "files": list(request.task.files),
             "checks": list(request.task.checks),

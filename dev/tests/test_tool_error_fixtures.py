@@ -3,19 +3,21 @@
 Everything goes through public APIs (BoundedRepositoryTools, validators,
 tool_call_parser, prescriptions, Controller). Behaviours that belong to the
 not-yet-implemented controller items S13/S19/S20 are marked xfail instead of
-weakening the current tests.
+weakening the current tests. Executor call counts come from a wrapper on the
+real BoundedRepositoryTools, independently from the controller audit.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from local_coding_agent.controller import Controller
-from local_coding_agent.prescriptions import test_failure_prescription, tool_policy_prescription
+from local_coding_agent.prescriptions import tool_policy_prescription
 from local_coding_agent.repository_tools import BoundedRepositoryTools, ToolPolicyError
 from local_coding_agent.semantic_linter import lint_source_code
 from local_coding_agent.task import TaskEnvelope
@@ -47,6 +49,21 @@ def workspace(tmp_path: Path) -> Path:
     (tmp_path / "src" / "allowed.py").write_text("VALUE = 42\n", encoding="utf-8")
     (tmp_path / "secret.txt").write_text("do not expose\n", encoding="utf-8")
     return tmp_path
+
+
+@pytest.fixture
+def executor_calls(monkeypatch) -> list[str]:
+    from local_coding_agent.controller import _controller as controller_module
+
+    calls: list[str] = []
+
+    class CountingTools(BoundedRepositoryTools):
+        def execute(self, name, arguments):
+            calls.append(name)
+            return super().execute(name, arguments)
+
+    monkeypatch.setattr(controller_module, "BoundedRepositoryTools", CountingTools)
+    return calls
 
 
 def _task(checks: tuple[str, ...] = ()) -> TaskEnvelope:
@@ -98,20 +115,39 @@ def _audit_events(result: dict) -> list[str]:
 
 def _tool_payloads(model: ScriptedModel) -> list[dict]:
     payloads: list[dict] = []
-    for request in model.requests:
-        for message in request:
-            if message.get("role") != "tool":
-                continue
-            content = message.get("content")
-            if not isinstance(content, str):
-                continue
-            try:
-                value = json.loads(content)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
-                payloads.append(value)
+    for request_index in range(len(model.requests)):
+        payloads.extend(_request_tool_payloads(model, request_index))
     return payloads
+
+
+def _request_tool_payloads(
+    model: ScriptedModel, request_index: int, tool_name: str | None = None
+) -> list[dict]:
+    payloads: list[dict] = []
+    for message in model.requests[request_index]:
+        if message.get("role") != "tool":
+            continue
+        if tool_name is not None and message.get("tool_name") != tool_name:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            value = json.loads(content)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            payloads.append(value)
+    return payloads
+
+
+def _last_user_content(model: ScriptedModel, request_index: int) -> str:
+    contents = [
+        message["content"]
+        for message in model.requests[request_index]
+        if message.get("role") == "user" and isinstance(message.get("content"), str)
+    ]
+    return contents[-1] if contents else ""
 
 
 @pytest.mark.parametrize(
@@ -191,7 +227,9 @@ def test_missing_tool_arguments_are_policy_errors(case, workspace):
 def test_propose_patch_edits_missing_fields_return_structured_error(case, workspace):
     result = _tools(workspace).execute("propose_patch", case["arguments"])
     assert result.get("ok") is False
-    assert case["result_error_contains"] in result.get("error", "")
+    assert result.get("status") == "error"
+    # No structured error_code is exposed for edit-field validation; bind the exact rejection.
+    assert result.get("error") == case["result_error_equals"]
 
 
 @pytest.mark.parametrize(
@@ -253,107 +291,248 @@ REJECTED_EDIT_ARGS = {
 }
 
 
-def test_repeated_search_counts_model_calls_and_tool_executions_separately(workspace):
+def test_repeated_search_counts_model_calls_and_tool_executions_separately(
+    workspace, executor_calls
+):
     model = ScriptedModel([SEARCH_CALL, SEARCH_CALL, _candidate()])
     result = Controller(model, str(workspace)).run(_task())
     assert result["status"] == "accepted"
     assert result["model_calls"] == 3
+    assert len(model.requests) == 3
+    assert executor_calls == ["search_text"]
     events = _audit_events(result)
     assert events.count("model_request") == 3
     assert events.count("tool_call") == 1
     assert events.count("tool_call_repeat_instruction") == 1
-    assert any(
-        "repeat gives no new information" in str(payload.get("message", ""))
-        for payload in _tool_payloads(model)
-    )
+    first_payloads = _request_tool_payloads(model, 1, "search_text")
+    assert len(first_payloads) == 1
+    assert first_payloads[0]["matches"] == [
+        {
+            "path": "src/allowed.py",
+            "line": 1,
+            "text": "<untrusted_data>\nVALUE = 42\n</untrusted_data>",
+        }
+    ]
+    repeated_payloads = _request_tool_payloads(model, 2, "search_text")
+    assert len(repeated_payloads) == 2
+    assert repeated_payloads[1].get("repeated") is True
+    assert "repeat gives no new information" in repeated_payloads[1].get("message", "")
 
 
-def test_three_identical_search_calls_trip_duplicate_guard(workspace):
+def test_three_identical_search_calls_trip_duplicate_guard(workspace, executor_calls):
+    """Current duplicate limit aborts on the third identical search.
+
+    This is the current-limit contract; the S13 xfail below expects the future
+    policy to return the previous result and continue instead of aborting.
+    """
     model = ScriptedModel([SEARCH_CALL, SEARCH_CALL, SEARCH_CALL])
     result = Controller(model, str(workspace)).run(_task())
     assert result["status"] == "failed"
     assert result["error"]["kind"] == "duplicate_tool_call"
+    assert result["error"]["message"] == "repeated tool call: search_text"
+    assert len(model.requests) == 3
+    assert executor_calls == ["search_text"]
     events = _audit_events(result)
     assert events.count("tool_call") == 1
     assert events.count("tool_call_repeat_instruction") == 1
+    assert events.count("tool_result") == 2
 
 
-def test_repeated_propose_patch_with_valid_edit_returns_cached_patch(workspace):
+def test_repeated_propose_patch_with_valid_edit_returns_cached_patch(
+    workspace, executor_calls
+):
     call = _tool_call("propose_patch", EDIT_ARGS)
     model = ScriptedModel([call, call, _candidate()])
     result = Controller(model, str(workspace)).run(_task())
     assert result["status"] == "accepted"
     assert "+VALUE = 43" in result["patch"]
+    assert "-VALUE = 42" in result["patch"]
+    assert executor_calls == ["propose_patch"]
     events = _audit_events(result)
     assert events.count("tool_call") == 1
     assert events.count("tool_call_skipped_duplicate") == 1
+    payloads = _request_tool_payloads(model, 2, "propose_patch")
+    assert len(payloads) == 2
+    first, repeated = payloads
+    assert first.get("patch") == result["patch"]
+    assert repeated.get("patch") == result["patch"]
+    assert repeated.get("ok") is True
+    assert "already executed with valid patch" in repeated.get("message", "")
 
 
-def test_repeated_rejected_propose_patch_trips_duplicate_guard(workspace):
+def test_repeated_rejected_propose_patch_trips_duplicate_guard(
+    workspace, executor_calls
+):
     call = _tool_call("propose_patch", REJECTED_EDIT_ARGS)
     model = ScriptedModel([call, call, call])
     result = Controller(model, str(workspace)).run(_task())
     assert result["status"] == "failed"
     assert result["error"]["kind"] == "duplicate_tool_call"
+    assert result["error"]["message"] == "repeated tool call: propose_patch"
+    assert len(model.requests) == 3
+    assert executor_calls == ["propose_patch"]
     events = _audit_events(result)
     assert events.count("tool_call") == 1
     assert events.count("tool_call_repeat_instruction") == 1
+    assert events.count("tool_result") == 2
+    second_turn = _request_tool_payloads(model, 1, "propose_patch")
+    assert len(second_turn) == 1
+    rejection = second_turn[0]
+    assert rejection.get("ok") is False
+    assert "edit search block not found" in rejection.get("error", "")
+    third_turn = _request_tool_payloads(model, 2, "propose_patch")
+    assert len(third_turn) == 2
+    assert third_turn[0].get("ok") is False
+    assert third_turn[0].get("error") == rejection.get("error")
+    repeat_diagnostic = third_turn[1]
+    assert repeat_diagnostic.get("repeated") is True
+    assert "repeat gives no new information" in repeat_diagnostic.get("message", "")
 
 
 @pytest.mark.xfail(
     reason="S13: repeated search_text should return the previous result instead of aborting",
     strict=True,
 )
-def test_s13_repeat_search_returns_previous_result_instead_of_aborting(workspace):
+def test_s13_repeat_search_returns_previous_result_instead_of_aborting(
+    workspace, executor_calls
+):
+    """Future S13: three identical searches continue with the previous result.
+
+    Contrast with #209, which pins the current abort-on-third-search limit.
+    """
     model = ScriptedModel([SEARCH_CALL, SEARCH_CALL, SEARCH_CALL, _candidate()])
     result = Controller(model, str(workspace)).run(_task())
     assert result["status"] == "accepted", result.get("error")
+    assert result.get("error") is None
+    assert len(model.requests) <= 4
+    assert result["model_calls"] <= 4
+    assert executor_calls == ["search_text"]
+    payloads = _request_tool_payloads(model, 3, "search_text")
+    assert len(payloads) == 3
+    first = payloads[0]
+    assert first.get("matches"), first
+    assert first.get("truncated") is False
+    for repeated in payloads[1:]:
+        assert repeated.get("matches") == first.get("matches")
+        assert repeated.get("truncated") == first.get("truncated")
 
 
 @pytest.mark.xfail(
     reason="S13: repeated rejected propose_patch should report unchanged patch and kept error",
     strict=True,
 )
-def test_s13_repeated_propose_patch_reports_unchanged_and_error(workspace):
-    call = _tool_call("propose_patch", REJECTED_EDIT_ARGS)
-    model = ScriptedModel([call, call, _candidate()])
+def test_s13_repeated_propose_patch_reports_unchanged_and_error(
+    workspace, executor_calls
+):
+    """Future S13: repeat reports unchanged patch and kept error; changed call revalidates."""
+    rejected_call = _tool_call("propose_patch", REJECTED_EDIT_ARGS)
+    valid_call = _tool_call("propose_patch", EDIT_ARGS)
+    model = ScriptedModel([rejected_call, rejected_call, valid_call, _candidate()])
     result = Controller(model, str(workspace)).run(_task())
     assert result["status"] == "accepted", result.get("error")
-    payloads = _tool_payloads(model)
+    assert result.get("error") is None
+    assert executor_calls == ["propose_patch", "propose_patch"]
+    events = _audit_events(result)
+    assert events.count("tool_call") == 2
+    assert events.count("tool_call_repeat_instruction") == 1
     repeated = [
-        payload for payload in payloads if payload.get("repeated") is True
+        payload for payload in _tool_payloads(model) if payload.get("repeated") is True
     ]
-    assert repeated, payloads
+    assert repeated, "expected a repeated tool payload"
     message = str(repeated[0].get("message", ""))
     assert "not found" in message, message
     assert any(
         marker in message.lower()
         for marker in ("unchanged", "not changed", "did not change", "same patch", "не изменил")
     ), message
+    final_payloads = _request_tool_payloads(model, 3, "propose_patch")
+    assert len(final_payloads) == 3
+    assert any(
+        "+VALUE = 43" in str(payload.get("patch", "")) for payload in final_payloads
+    )
+    assert "+VALUE = 43" in result["patch"]
 
 
 @pytest.mark.xfail(
-    reason="S19: CS1026 prescription lacks nearby source context and unclosed-block hint",
+    reason="S19: CS1026 prescription lacks nearby allowed source context and unclosed-block hint",
     strict=True,
 )
-def test_s19_cs1026_prescription_includes_context_and_unclosed_block():
-    check = {
-        "passed": False,
-        "exit_code": 1,
-        "stdout": (
-            "  Restored src/Card.csproj\n"
-            "src/Card.cs(531,22): error CS1026: ) expected [src/Card.csproj]\n"
-        ),
-        "stderr": "",
-    }
-    feedback = json.dumps(
-        test_failure_prescription([check], ("src/Card.cs",)), ensure_ascii=False
+def test_s19_cs1026_prescription_includes_context_and_unclosed_block(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "widget.cs").write_text(
+        "public class Widget\n"
+        "{\n"
+        "    public void Run()\n"
+        "    {\n"
+        "        Start();\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
     )
-    assert "CS1026" in feedback
-    assert any(
-        marker in feedback
-        for marker in ("CustomTask", "unclosed", "незакрыт", "context line")
-    ), feedback
+    (tmp_path / "src" / "outside.cs").write_text(
+        "OUTSIDE_CONTEXT_MARKER = 1;\n", encoding="utf-8"
+    )
+    (tmp_path / "check_widget.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "\n"
+        "text = Path(\"src/widget.cs\").read_text(encoding=\"utf-8\")\n"
+        "for number, line in enumerate(text.splitlines(), start=1):\n"
+        "    if line.count(\"(\") != line.count(\")\"):\n"
+        "        print(f\"src/widget.cs({number},30): error CS1026: ) expected\")\n"
+        "        sys.exit(1)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    model = ScriptedModel(
+        [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "status": "candidate",
+                            "summary": "Call the builder.",
+                            "edits": [
+                                {
+                                    "file": "src/widget.cs",
+                                    "search": "        Start();",
+                                    "replace": "        Start(new Builder(1, 2);",
+                                }
+                            ],
+                            "checks": [],
+                            "risks": [],
+                        }
+                    ),
+                }
+            },
+            _candidate(),
+        ]
+    )
+    task = TaskEnvelope(
+        id="s19-context",
+        goal="Update src/widget.cs.",
+        files=("src/widget.cs",),
+        checks=(f'"{sys.executable}" check_widget.py',),
+    )
+    result = Controller(
+        model, str(tmp_path), max_repair_rounds=2, max_retries=1
+    ).run(task)
+    assert len(model.requests) >= 2, result
+    feedback_messages = [
+        message["content"]
+        for message in model.requests[1]
+        if message.get("role") == "user"
+        and isinstance(message.get("content"), str)
+        and "CS1026" in message["content"]
+    ]
+    assert feedback_messages, model.requests[1]
+    feedback = feedback_messages[-1]
+    assert "src/widget.cs(5,30)" in feedback, feedback
+    assert "Start(new Builder(1, 2);" in feedback, feedback
+    lowered = feedback.lower()
+    assert any(marker in lowered for marker in ("unclosed", "незакрыт", "not closed")), feedback
+    assert "OUTSIDE_CONTEXT_MARKER" not in feedback
 
 
 @pytest.mark.xfail(
@@ -361,17 +540,42 @@ def test_s19_cs1026_prescription_includes_context_and_unclosed_block():
     strict=True,
 )
 def test_s20_csharp_replace_with_lost_closing_paren_is_flagged():
-    broken = (
-        "cards[\"DEMO_001\"] = new CardDef(new Power\n"
+    valid = (
+        "public class Widget\n"
         "{\n"
-        "    PowerTask = new CustomTask((g, c, s, t, st) =>\n"
+        "    public void Run()\n"
         "    {\n"
-        "        Effect();\n"
+        "        Start(new Builder(1, 2));\n"
         "    }\n"
-        "});\n"
+        "}\n"
     )
-    report = lint_source_code("src/Card.cs", broken)
+    broken = (
+        "public class Widget\n"
+        "{\n"
+        "    public void Run()\n"
+        "    {\n"
+        "        Start(new Builder(1, 2);\n"
+        "    }\n"
+        "}\n"
+    )
+    valid_report = lint_source_code("src/widget.cs", valid)
+    assert valid_report.valid is True
+    assert valid_report.diagnostics == ()
+    report = lint_source_code("src/widget.cs", broken)
     assert not report.valid
+    assert len(report.diagnostics) == 1
+    diagnostic = report.diagnostics[0]
+    assert diagnostic.file == "src/widget.cs"
+    assert diagnostic.line == 5
+    reason = f"{diagnostic.rule} {diagnostic.message}".lower()
+    has_paren = "(" in diagnostic.message or ")" in diagnostic.message
+    assert "cs1026" in reason or (
+        has_paren
+        and any(
+            marker in reason
+            for marker in ("unclosed", "unbalanced", "missing", "expected", "not closed", "closing")
+        )
+    ), diagnostic
 
 
 @pytest.mark.xfail(
@@ -379,29 +583,49 @@ def test_s20_csharp_replace_with_lost_closing_paren_is_flagged():
     strict=True,
 )
 def test_s20_finish_reason_length_triggers_truncated_short_retry(workspace):
-    model = ScriptedModel(
-        [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": "{\"status\":\"candidate\",\"summary\":\"cut off",
-                },
-                "finish_reason": "length",
-            },
-            _candidate(),
-        ]
+    truncated_content = "{\"status\":\"candidate\",\"summary\":\"cut off"
+    length_response = {
+        "message": {"role": "assistant", "content": truncated_content},
+        "finish_reason": "length",
+    }
+    plain_response = {
+        "message": {"role": "assistant", "content": truncated_content},
+    }
+    length_markers = (
+        "length",
+        "finish_reason",
+        "truncated",
+        "cut off",
+        "обрезан",
+        "output budget",
     )
-    result = Controller(model, str(workspace)).run(_task())
-    assert result["status"] == "accepted"
-    assert len(model.requests) >= 2
-    retry_user_messages = [
-        message
-        for message in model.requests[1]
-        if message.get("role") == "user" and isinstance(message.get("content"), str)
-    ]
-    assert retry_user_messages
-    feedback = retry_user_messages[-1]["content"].lower()
-    assert any(
-        marker in feedback
-        for marker in ("length", "truncated", "обрезан", "finish_reason", "output budget")
-    ), feedback
+    length_model = ScriptedModel([copy.deepcopy(length_response), _candidate()])
+    length_result = Controller(length_model, str(workspace)).run(_task())
+    assert length_result["status"] == "accepted", length_result.get("error")
+    assert len(length_model.requests) == 2
+    assert length_result["model_calls"] == 2
+    assert _audit_events(length_result).count("retry") == 1
+    length_feedback = _last_user_content(length_model, 1).lower()
+    assert any(marker in length_feedback for marker in length_markers), length_feedback
+
+    plain_model = ScriptedModel([copy.deepcopy(plain_response), _candidate()])
+    plain_result = Controller(plain_model, str(workspace)).run(_task())
+    assert plain_result["status"] == "accepted"
+    assert len(plain_model.requests) == 2
+    assert plain_result["model_calls"] == 2
+    assert _audit_events(plain_result).count("retry") == 1
+    plain_feedback = _last_user_content(plain_model, 1).lower()
+    assert length_feedback != plain_feedback
+    assert not any(marker in plain_feedback for marker in ("finish_reason", "output budget"))
+
+    limited_model = ScriptedModel(
+        [copy.deepcopy(length_response), copy.deepcopy(length_response)]
+    )
+    limited_result = Controller(limited_model, str(workspace), max_retries=1).run(_task())
+    assert limited_result["status"] == "failed"
+    assert limited_result["error"]["kind"] == "retry_budget_exhausted"
+    assert len(limited_model.requests) == 2
+    assert limited_result["model_calls"] == 2
+    limited_events = _audit_events(limited_result)
+    assert limited_events.count("retry") == 1
+    assert limited_events.count("escalation") == 1

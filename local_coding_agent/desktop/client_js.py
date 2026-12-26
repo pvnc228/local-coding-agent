@@ -2398,6 +2398,8 @@ DESKTOP_CLIENT_JS = r"""
       if (t.outcome) outcomeBits.push(`outcome ${t.outcome}`);
       if (t.freshness) outcomeBits.push(`freshness ${t.freshness}`);
       if (t.workspace_state) outcomeBits.push(`workspace ${t.workspace_state}`);
+      if (isTask && t.patch_masked) outcomeBits.push('patch masked — re-submit raw task to apply');
+      if (isTask && t.checks_redacted) outcomeBits.push('checks redacted — masked commands cannot run');
       const taskResult = isTask ? (failureText(t) || t.summary || '') : '';
       if (isTask && taskResult) outcomeBits.push(taskResult);
       setText('delegatedOutcome', outcomeBits.join(' · ') || '—');
@@ -2482,6 +2484,10 @@ DESKTOP_CLIENT_JS = r"""
         const isCancelling = t.status === 'running' && Boolean(t.cancelling);
         const cancelLabel = t.status === 'queued' ? 'Cancel waiting' : (isCancelling ? 'Cancelling…' : 'Cancel running');
         const taskId = escapeAttr(t.id);
+        const maskedReason = t.patch_masked
+          ? 'Patch is masked in storage; the exact original is unavailable. Re-submit the raw task to apply.'
+          : (t.checks_redacted ? 'Checks are redacted; masked commands cannot be executed. Re-submit the raw task.' : '');
+        const applyDisabled = Boolean(maskedReason) || (t.id === lastAppliedId && rollbackAvailable);
         return `
         <div class="task task--${escapeAttr(t.status)}${isCurrent ? ' galley-entry-current is-current' : ''}"
              data-task-select="${taskId}"
@@ -2497,8 +2503,9 @@ DESKTOP_CLIENT_JS = r"""
           ${previousAttemptHtml(t)}
           ${t.summary ? `<div class="task-summary">${escapeHtml(t.summary)}</div>` : ''}
           ${Array.isArray(t.checks_results) && t.checks_results.length ? `<div class="task-meta">Evidence: ${escapeHtml(taskEvidenceText(t))}</div>` : ''}
+          ${maskedReason ? `<div class="task-error" data-task-masked-reason>${escapeHtml(maskedReason)}</div>` : ''}
           ${errorText && errorText !== t.summary ? `<div class="task-error">${escapeHtml(errorText)}</div>` : ''}
-          <div class="task-actions">${(t.status === 'queued' || t.status === 'running') ? `<button type="button" data-task-action="cancel" data-task-id="${taskId}" class="btn" ${isCancelling ? 'disabled' : ''}>${cancelLabel}</button>` : ''}${terminal ? `<button type="button" data-task-action="retry" data-task-id="${taskId}" class="btn" aria-label="${escapeAttr(`Retry task ${t.id}`)}">Retry</button>` : ''}${(t.status === 'accepted' && t.patch && t.patch.trim()) ? `<button type="button" data-task-action="rollback" class="btn" ${t.id === lastAppliedId && rollbackAvailable ? '' : 'disabled'}>Rollback</button><button type="button" data-task-action="apply" data-task-id="${taskId}" class="btn btn--pass" ${t.id === lastAppliedId && rollbackAvailable ? 'disabled' : ''}>Apply</button>` : ''}</div>
+          <div class="task-actions">${(t.status === 'queued' || t.status === 'running') ? `<button type="button" data-task-action="cancel" data-task-id="${taskId}" class="btn" ${isCancelling ? 'disabled' : ''}>${cancelLabel}</button>` : ''}${terminal ? `<button type="button" data-task-action="retry" data-task-id="${taskId}" class="btn" aria-label="${escapeAttr(`Retry task ${t.id}`)}">Retry</button>` : ''}${(t.status === 'accepted' && t.patch && t.patch.trim()) ? `<button type="button" data-task-action="rollback" class="btn" ${t.id === lastAppliedId && rollbackAvailable ? '' : 'disabled'}>Rollback</button><button type="button" data-task-action="apply" data-task-id="${taskId}" class="btn btn--pass" ${applyDisabled ? 'disabled' : ''} title="${escapeAttr(maskedReason)}">Apply</button>` : ''}</div>
         </div>
       `}).join('');
       // Rebuild only when the markup changed: polling replacing the list under a pointer press swallows the click.
@@ -2608,6 +2615,12 @@ DESKTOP_CLIENT_JS = r"""
     async function applyQueuedTask(id) {
       const t = TASKS.find(x => x.id === id);
       if (!t || t.status !== 'accepted' || !t.patch) return;
+      if (t.patch_masked || t.checks_redacted) {
+        showToast(t.patch_masked
+          ? 'Apply unavailable: patch is masked in storage; re-submit the raw task'
+          : 'Apply unavailable: checks are redacted; re-submit the raw task', 'warn');
+        return;
+      }
       const ok = await askDialog({ title: 'Apply proposal', body: `Apply the patch from ${id} to the workspace? Targeted checks will re-run.`, confirmLabel: 'Apply' });
       if (!ok) return;
       const checks = await resolveCheckCommands(checkCommands(t.checks));

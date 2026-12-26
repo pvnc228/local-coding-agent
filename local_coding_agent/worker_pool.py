@@ -63,21 +63,21 @@ class SharedExecutionGate:
             self._admitted += 1
         return _ExecutionLease(self)
 
-    def run(self, function, *args):
+    def run(self, function, *args, **kwargs):
         lease = self.try_acquire()
         if lease is None:
             raise ExecutionOverload("bounded execution queue is full")
         try:
-            return self.run_reserved(lease, function, *args)
+            return self.run_reserved(lease, function, *args, **kwargs)
         finally:
             lease.release()
 
-    def run_reserved(self, lease: _ExecutionLease, function, *args):
+    def run_reserved(self, lease: _ExecutionLease, function, *args, **kwargs):
         """Run an already-admitted task while holding a shared active slot."""
 
         self._slots.acquire()
         try:
-            return function(*args)
+            return function(*args, **kwargs)
         finally:
             self._slots.release()
 

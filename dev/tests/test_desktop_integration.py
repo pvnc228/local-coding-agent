@@ -533,6 +533,266 @@ def test_s08_task_storage_masks_goal_error_summary_and_checks_but_keeps_raw_patc
         assert secret not in json.dumps(saved)
 
 
+def test_delegated_mirror_keeps_masked_journal_refuses_replay_and_applies_literal(tmp_path):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+    from local_coding_agent.task import TaskEnvelope
+
+    _git_repo(tmp_path)
+    a_file = tmp_path / "a.py"
+    test_file = tmp_path / "test_value.py"
+    a_file.write_text("VALUE = 1\n", encoding="utf-8")
+    test_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    class _PatchModel:
+        def __init__(self):
+            self.patch = ""
+
+        def chat(self, messages, *, tools=None, response_format=None):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "status": "candidate",
+                            "summary": "update value",
+                            "patch": self.patch,
+                            "checks": [],
+                            "risks": [],
+                        }
+                    ),
+                }
+            }
+
+    model = _PatchModel()
+    service = DelegationService({"fixture": tmp_path}, model_factory=lambda profile: model)
+    q = "'"
+
+    def diff(name, old, new):
+        return (
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            f"@@ -1 +1 @@\n-{old}\n+{new}\n"
+        )
+
+    pass_check = f'"{sys.executable}" -c "pass"'
+    model.patch = diff("a.py", "VALUE = 1", 'PASSWORD = "example-test-value"')
+    secret_result = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="mirror-secret",
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(
+                id="t-secret",
+                goal="set password",
+                files=("a.py",),
+                checks=(pass_check,),
+                allow_test_edits=True,
+                test_files=("qa/custom.py",),
+            ),
+        ),
+    )
+    assert secret_result["status"] == "accepted", secret_result
+
+    masked_check = (
+        f'"{sys.executable}" -c "PASSWORD={q}check-secret-value{q}; '
+        f'from pathlib import Path; Path({q}check.marker{q}).write_text({q}1{q})"'
+    )
+    marker_check_path = tmp_path / "check.marker"
+    model.patch = diff("a.py", "VALUE = 1", "VALUE = 3")
+    check_result = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="mirror-check",
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(
+                id="t-check",
+                goal="masked command",
+                files=("a.py",),
+                checks=(masked_check,),
+            ),
+        ),
+    )
+    assert check_result["status"] == "accepted", check_result
+
+    literal_check = (
+        f'"{sys.executable}" -c "PASSWORD={q}[REDACTED]{q}; '
+        f"from test_value import VALUE; assert VALUE == 2; "
+        f'from pathlib import Path; Path({q}literal.marker{q}).write_text({q}1{q})"'
+    )
+    model.patch = diff("test_value.py", "VALUE = 1", "VALUE = 2")
+    literal_result = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="mirror-literal",
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(
+                id="t-literal",
+                goal="edit test with literal marker",
+                files=("test_value.py",),
+                checks=(literal_check,),
+                allow_test_edits=True,
+                test_files=("qa/",),
+            ),
+        ),
+    )
+    assert literal_result["status"] == "accepted", literal_result
+    assert literal_result["test_edits"] is True
+    assert literal_result["test_files"] == ["test_value.py"]
+
+    journal_text = (tmp_path / ".local_agent_tasks.json").read_text(encoding="utf-8")
+    assert "example-test-value" not in journal_text
+    assert "check-secret-value" not in journal_text
+    records = {item["id"]: item for item in json.loads(journal_text)}
+    assert records["mirror-secret"]["patch_masked"] is True
+    assert "[REDACTED]" in records["mirror-secret"]["patch"]
+    assert records["mirror-secret"]["checks_redacted"] is False
+    assert records["mirror-secret"]["allow_test_edits"] is True
+    assert records["mirror-secret"]["test_files_policy"] == ["qa/custom.py"]
+    assert records["mirror-check"]["checks_redacted"] is True
+    assert records["mirror-literal"]["patch_masked"] is False
+    assert records["mirror-literal"]["checks_redacted"] is False
+    assert records["mirror-literal"]["test_edits"] is True
+    assert records["mirror-literal"]["test_files"] == ["test_value.py"]
+
+    body_for = lambda card: {
+        "patch": card["patch"],
+        "files": card["files"],
+        "checks": card["checks"],
+        "task_id": card["id"],
+        "allow_test_edits": card.get("allow_test_edits") is True,
+        "test_files": card.get("test_files_policy") or [],
+    }
+
+    with DesktopServer(workspace=tmp_path) as server:
+        cards = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}
+        assert cards["mirror-secret"]["patch_masked"] is True
+        assert cards["mirror-secret"]["freshness"] == "current"
+        assert cards["mirror-secret"]["allow_test_edits"] is True
+        assert cards["mirror-secret"]["test_files_policy"] == ["qa/custom.py"]
+        assert cards["mirror-check"]["checks_redacted"] is True
+        before_a = a_file.read_bytes()
+        masked_patch = _post(server, "/api/apply", body_for(cards["mirror-secret"]))
+        assert masked_patch["status"] == "rejected" and masked_patch["error_kind"] == "patch_unavailable"
+        assert a_file.read_bytes() == before_a
+        masked_command = _post(server, "/api/apply", body_for(cards["mirror-check"]))
+        assert masked_command["status"] == "rejected" and masked_command["error_kind"] == "checks_unavailable"
+        assert a_file.read_bytes() == before_a
+        assert not marker_check_path.exists()
+        after_reject = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}
+        assert not after_reject["mirror-secret"].get("outcome")
+        assert not after_reject["mirror-check"].get("outcome")
+        assert not after_reject["mirror-literal"].get("outcome")
+
+    # Restart: persisted masked records still refuse; literal [REDACTED] still applies exactly.
+    with DesktopServer(workspace=tmp_path) as server:
+        cards = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}
+        again = _post(server, "/api/apply", body_for(cards["mirror-secret"]))
+        assert again["status"] == "rejected" and again["error_kind"] == "patch_unavailable"
+        assert a_file.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+        retried = _post(server, "/api/tasks/retry", {"id": "mirror-check"})
+        assert retried["status"] == "failed" and "redacted" in retried["error"]
+        ids = {item["id"] for item in _get(server, "/api/tasks")["tasks"]}
+        assert "mirror-check" in ids and len(ids) == 3
+
+        applied = _post(server, "/api/apply", body_for(cards["mirror-literal"]))
+        assert applied["status"] == "applied", applied
+        assert applied["test_edits"] is True and applied["test_files"] == ["test_value.py"]
+        assert test_file.read_text(encoding="utf-8") == "VALUE = 2\n"
+        assert a_file.read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert (tmp_path / "literal.marker").exists()
+        done = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}
+        assert done["mirror-literal"]["outcome"] == "applied"
+        assert done["mirror-literal"]["test_edits"] is True
+        assert done["mirror-literal"]["test_files"] == ["test_value.py"]
+        assert not done["mirror-secret"].get("outcome")
+        assert not done["mirror-check"].get("outcome")
+
+        rolled = _post(server, "/api/rollback", {})
+        assert rolled["status"] == "rolled_back"
+        assert test_file.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_desktop_apply_rejects_old_card_after_same_request_id_is_recreated(tmp_path):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+    from local_coding_agent.task import TaskEnvelope
+
+    _git_repo(tmp_path)
+    target = tmp_path / "a.py"
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+
+    class _Model:
+        patch = ""
+
+        def chat(self, messages, *, tools=None, response_format=None):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "status": "candidate",
+                            "summary": "update",
+                            "patch": self.patch,
+                            "checks": [],
+                            "risks": [],
+                        }
+                    ),
+                }
+            }
+
+    model = _Model()
+    service = DelegationService(
+        {"fixture": tmp_path}, model_factory=lambda profile: model, max_cached_results=1
+    )
+    check = f'"{sys.executable}" -c "pass"'
+
+    def delegate(request_id: str, goal: str, value: int):
+        model.patch = (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n"
+            f"-VALUE = 1\n+VALUE = {value}\n"
+        )
+        return service.delegate(
+            "caller",
+            DelegationRequest(
+                request_id=request_id,
+                workspace_ref="fixture",
+                model_profile="qwen2.5-1.5b",
+                task=TaskEnvelope(id=request_id, goal=goal, files=("a.py",), checks=(check,)),
+            ),
+        )
+
+    assert delegate("reused-id", "update", 2)["status"] == "accepted"
+    with DesktopServer(workspace=tmp_path) as server:
+        old_card = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}["reused-id"]
+        body_for = lambda card: {
+            "patch": card["patch"],
+            "files": card["files"],
+            "checks": card["checks"],
+            "task_id": card["id"],
+            "allow_test_edits": card.get("allow_test_edits") is True,
+            "test_files": card.get("test_files_policy") or [],
+        }
+        assert delegate("other-id", "evict", 9)["status"] == "accepted"
+        assert delegate("reused-id", "update v2", 3)["status"] == "accepted"
+        new_card = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}["reused-id"]
+        assert old_card["patch"] != new_card["patch"]
+        stale_card = _post(server, "/api/apply", body_for(old_card))
+        assert stale_card["status"] == "rejected"
+        assert stale_card["error_kind"] == "task_version_mismatch"
+        assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+        record = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}["reused-id"]
+        assert not record.get("outcome") and server.last_applied_task_id is None
+
+        applied = _post(server, "/api/apply", body_for(new_card))
+        assert applied["status"] == "applied"
+        assert target.read_text(encoding="utf-8") == "VALUE = 3\n"
+        rolled = _post(server, "/api/rollback", {})
+        assert rolled["status"] == "rolled_back"
+        assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
 def test_s08_session_storage_masks_transcript_but_preserves_raw_patch_for_apply(tmp_path):
     _git_repo(tmp_path)
     secret = "supersecret789"
@@ -999,13 +1259,15 @@ def test_s07_ui_exposes_test_edits_and_redaction_fields():
     html = render_desktop_html()
     for element_id in ("taskQueueAllowTestEdits", "delegatedTestEdits", "delegatedRedacted"):
         assert f'id="{element_id}"' in html, element_id
-    for unwanted in ('id="delegatedPatchNote"', "DISPLAY MASKED"):
-        assert unwanted not in html
-        assert unwanted not in DESKTOP_CLIENT_JS
     for needle in (
         "TEST EDITS",
         "REDACTED",
         "allow_test_edits",
         "test_files_policy",
+        "patch_masked",
+        "checks_redacted",
+        "data-task-masked-reason",
+        "Apply unavailable",
     ):
         assert needle in DESKTOP_CLIENT_JS, needle
+    # Warning/explanation strings are allowed; action availability is checked in the Node UI test.

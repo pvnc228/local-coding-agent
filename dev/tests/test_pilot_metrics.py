@@ -1,4 +1,4 @@
-"""Tests for dev/tools/c106_metrics.py on synthetic artifacts (S31, S32)."""
+"""Tests for dev/tools/pilot_metrics.py on synthetic artifacts."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 
 TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 _SPEC = importlib.util.spec_from_file_location(
-    "c106_metrics_under_test", TOOLS_DIR / "c106_metrics.py"
+    "pilot_metrics_under_test", TOOLS_DIR / "pilot_metrics.py"
 )
 metrics_module = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = metrics_module
@@ -119,7 +119,7 @@ def _synthetic_records() -> list[dict]:
         ),
         _record(
             "T4", 1, "accepted",
-            hint="Existing API example from another card: new WeaponTask(\"T\").Process(g, c, s, t, st);",
+            hint="Existing API example from another module: new Job(\"sample\").Run(1, 2);",
             audit=_events(("model_request", 1), ("model_response", 1)),
             model_calls=1, tokens=8, seconds=1.0,
         ),
@@ -192,8 +192,8 @@ def test_cli_errors_for_missing_and_empty_inputs(tmp_path, capsys):
     assert "no run records found" in capsys.readouterr().err
 
 
-def test_loads_c106_five_directory_layout(tmp_path):
-    root = tmp_path / "five"
+def test_loads_trial_directory_layout(tmp_path):
+    root = tmp_path / "trial"
     (root / "results").mkdir(parents=True)
     (root / "hints").mkdir()
     result = {
@@ -202,19 +202,19 @@ def test_loads_c106_five_directory_layout(tmp_path):
         "eval_count": 33,
         "audit": _events(("model_request", 2), ("tool_call", 1), ("post_apply_check", 1)),
     }
-    (root / "results" / "CARD_A.try1.json").write_text(
+    (root / "results" / "TASK_A.try1.json").write_text(
         json.dumps(result), encoding="utf-8"
     )
-    (root / "results" / "CARD_A.try1.time").write_text("12.5\n", encoding="utf-8")
-    (root / "hints" / "CARD_A.try1.txt").write_text(
-        "Replace the empty registration with exactly:\n"
-        "cards[\"CARD_A\"] = new CardDef(new Power { PowerTask = new CustomTask((g, c, s, t, st) => { Effect(); }) });\n",
+    (root / "results" / "TASK_A.try1.time").write_text("12.5\n", encoding="utf-8")
+    (root / "hints" / "TASK_A.try1.txt").write_text(
+        "Replace the placeholder line with exactly:\n"
+        "result = build(1, 2)\n",
         encoding="utf-8",
     )
     metrics = metrics_module.compute_metrics(metrics_module.collect_runs([root]))
     assert metrics["tasks"] == 1
     assert metrics["first_attempt_accepted"]["count"] == 1
-    run = metrics["per_task"]["CARD_A"]["runs"][0]
+    run = metrics["per_task"]["TASK_A"]["runs"][0]
     assert run["seconds"] == 12.5
     assert run["hint_kind"] == "oracle"
     assert metrics["tool_executions"] == 1
@@ -227,7 +227,7 @@ def test_loads_holdout_wrapped_record_layout(tmp_path):
     runs = root / "runs-clean"
     runs.mkdir(parents=True)
     record = {
-        "task": "CARD_B",
+        "task": "TASK_B",
         "attempt": 1,
         "elapsed_seconds": 4.25,
         "hint": "",
@@ -239,11 +239,11 @@ def test_loads_holdout_wrapped_record_layout(tmp_path):
             ),
         },
     }
-    (runs / "CARD_B-a1.json").write_text(json.dumps(record), encoding="utf-8")
+    (runs / "TASK_B-a1.json").write_text(json.dumps(record), encoding="utf-8")
     (runs / "summary.json").write_text('{"tasks": []}', encoding="utf-8")
     metrics = metrics_module.compute_metrics(metrics_module.collect_runs([root]))
     assert metrics["tasks"] == 1
-    row = metrics["per_task"]["CARD_B"]["runs"][0]
+    row = metrics["per_task"]["TASK_B"]["runs"][0]
     assert row["status"] == "failed"
     assert row["error_kind"] == "retry_budget_exhausted"
     assert row["hint_kind"] == "none"
@@ -252,12 +252,12 @@ def test_loads_holdout_wrapped_record_layout(tmp_path):
     assert metrics["real_test_runs"] == 0
 
 
-def test_holdout_parent_summary_fills_missing_seconds(tmp_path):
+def test_holdout_parent_summary_fills_missing_seconds_and_keeps_own_time(tmp_path):
     root = tmp_path / "holdout"
     runs = root / "runs-clean"
     runs.mkdir(parents=True)
     record = {
-        "task": "CARD_C",
+        "task": "TASK_C",
         "attempt": 1,
         "hint": "",
         "result": {
@@ -266,14 +266,33 @@ def test_holdout_parent_summary_fills_missing_seconds(tmp_path):
             "audit": _events(("model_request", 2), ("model_response", 2)),
         },
     }
-    (runs / "CARD_C-a1.json").write_text(json.dumps(record), encoding="utf-8")
+    own_time = {
+        "task": "TASK_D",
+        "attempt": 1,
+        "elapsed_seconds": 3.5,
+        "hint": "",
+        "result": {
+            "status": "failed",
+            "error": {"kind": "duplicate_tool_call", "message": "repeated tool call"},
+            "audit": _events(("model_request", 2), ("model_response", 2)),
+        },
+    }
+    (runs / "TASK_C-a1.json").write_text(json.dumps(record), encoding="utf-8")
+    (runs / "TASK_D-a1.json").write_text(json.dumps(own_time), encoding="utf-8")
     (runs / "summary.json").write_text(
-        json.dumps({"tasks": [{"task": "CARD_C", "attempt": 1, "elapsed_s": 9.75}]}),
+        json.dumps(
+            {
+                "tasks": [
+                    {"task": "TASK_C", "attempt": 1, "elapsed_s": 9.75},
+                    {"task": "TASK_D", "attempt": 1, "elapsed_s": 9.75},
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     metrics = metrics_module.compute_metrics(metrics_module.collect_runs([root]))
-    row = metrics["per_task"]["CARD_C"]["runs"][0]
-    assert row["seconds"] == 9.75
+    assert metrics["per_task"]["TASK_C"]["runs"][0]["seconds"] == 9.75
+    assert metrics["per_task"]["TASK_D"]["runs"][0]["seconds"] == 3.5
 
 
 def test_tool_executions_keeps_valid_calls_next_to_truncated_json(tmp_path):
@@ -342,14 +361,17 @@ def test_unknown_explicit_hint_kind_is_preserved_in_breakdown(tmp_path):
     assert "manual_note: 1 / 1" in summary
 
 
-def test_real_c106_five_hints_classification():
+def test_hint_samples_classification():
     fixture = json.loads(
-        (Path(__file__).parent / "fixtures" / "hints" / "c106_five_hints.json").read_text(
+        (Path(__file__).parent / "fixtures" / "hints" / "hint_samples.json").read_text(
             encoding="utf-8"
         )
     )
     hints = fixture["hints"]
-    assert len(hints) == 10
+    expected_classes = {"none", "direction", "api_example", "helper_snippet", "oracle"}
+    assert len(hints) == 11
+    assert len({item["id"] for item in hints}) == len(hints)
+    assert {item["expected"] for item in hints} == expected_classes
     for item in hints:
         assert metrics_module.classify_hint_kind(item["text"]) == item["expected"], item["id"]
 
@@ -358,31 +380,31 @@ def test_real_c106_five_hints_classification():
     ("text", "expected"),
     [
         ("", "none"),
-        ("This effect is a deathrattle, not a battlecry. Change only the target line.", "direction"),
+        ("Change only the target line.", "direction"),
         (
-            "Existing API example from another card: new WeaponTask(\"T\").Process(g, c, s, t, st);",
+            "Existing API example from another module: new Job(\"sample\").Run(1, 2);",
             "api_example",
         ),
         (
-            "Use PowerTask = new CustomTask((g, c, s, t, st) => { ... }) inside new CardDef(new Power { ... }).",
+            "Use Widget = new Builder((a, b) => { ... }) inside new Config(new Options { ... }).",
             "api_example",
         ),
         (
-            "Existing helper in the same core: CoreMechanics.ImbueTask() returns the imbue task. "
-            "Shape example from other cards: new CardDef(new Power { DeathrattleTask = ... });",
+            "Existing helper in the same core: Registry.BuildTask() returns a task. "
+            "Shape example from other modules: new Config(new Options { Value = ... });",
             "helper_snippet",
         ),
         (
-            "Replace the empty registration with exactly:\n"
-            "cards[\"EDR_227\"] = new CardDef(new Power { DeathrattleTask = CoreMechanics.ImbueTask() });",
+            "Replace the placeholder line with exactly:\n"
+            "result = build(1, 2)",
             "oracle",
         ),
         (
             "Use exactly this registration (replace only the empty line):\n"
-            "cards[\"EDR_484\"] = new CardDef(new Power\n{\n    Trigger = new Trigger();\n});",
+            "entry = new Entry()",
             "oracle",
         ),
-        ("Did you check the deathrattle? It is on the card.", "direction"),
+        ("Did you check the configuration? It is in the file.", "direction"),
         ("For example, change only the target line.", "direction"),
         ("Wrap the body in braces { } if needed.", "direction"),
         ("Это не готовый код, а только направление.", "direction"),

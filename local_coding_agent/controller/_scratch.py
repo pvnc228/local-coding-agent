@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -66,6 +67,49 @@ def _copy_names(root: Path, max_files: int) -> list[Path]:
             if len(names) > max_files:
                 raise ValueError('scratch file count limit exceeded')
     return names
+
+
+def workspace_fingerprint(
+    workspace: str | Path, *, max_files: int = 20_000, max_bytes: int = 256_000_000
+) -> str | None:
+    """Content digest of every file a scratch copy would see; None if unverifiable.
+
+    Checks can read files outside ``task.files``, so a scratch verdict is only
+    reusable while this whole-workspace digest is unchanged.
+    """
+    try:
+        root = Path(workspace).resolve(strict=True)
+        digest = hashlib.sha256()
+        total = 0
+        for relative in _copy_names(root, max_files):
+            if relative.is_absolute() or '..' in relative.parts:
+                return None
+            source = root / relative
+            if not source.exists():
+                continue  # tracked deletion
+            if not source.is_file():
+                return None
+            for parent in (source, *source.parents):
+                if parent == root:
+                    break
+                if _linked(parent):
+                    return None
+            before = source.lstat()
+            if _linked(source):
+                return None
+            total += before.st_size
+            if total > max_bytes:
+                return None
+            data = source.read_bytes()
+            after = source.lstat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                return None
+            encoded = relative.as_posix().encode('utf-8', 'surrogatepass')
+            digest.update(len(encoded).to_bytes(4, 'big') + encoded)
+            digest.update(len(data).to_bytes(8, 'big') + data)
+        return digest.hexdigest()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 @contextmanager

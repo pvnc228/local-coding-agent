@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from local_coding_agent.desktop.server import DesktopServer
+from local_coding_agent.desktop.server._server import PersistenceError
 
 PASS_CHECK = 'python -c "raise SystemExit(0)"'
 DIFF = (
@@ -143,6 +145,282 @@ def test_task_queue_reports_stage_backend_slot_and_cancel_scope(tmp_path):
     assert ran == [first_id]  # queue-cancelled task never occupied the slot
 
 
+def test_cancel_running_holds_slot_until_model_call_finishes(tmp_path):
+    from local_coding_agent.controller import Controller
+
+    entered, release, finished, second_entered = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    calls: list[int] = []
+    call_lock = threading.Lock()
+    order: list[str] = []
+
+    class _Model:
+        def chat(self, messages, *, tools=None, response_format=None):
+            with call_lock:
+                calls.append(1)
+                call_number = len(calls)
+            if call_number == 1:
+                order.append("first_entered")
+                entered.set()
+                release.wait(timeout=10)
+                finished.set()
+                order.append("first_finished")
+            else:
+                order.append("second_entered")
+                second_entered.set()
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"status": "candidate", "summary": "ok", "patch": "", "checks": [], "risks": []}
+                    ),
+                }
+            }
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda profile, ws, cancel_event=None: Controller(
+            _Model(), ws, cancel_event=cancel_event
+        )
+        first_id = _post_json(
+            server, "/api/tasks", {"goal": "one", "files": ["a.py"]}
+        )["task"]["id"]
+        assert entered.wait(timeout=4)
+        second_id = _post_json(
+            server, "/api/tasks", {"goal": "two", "files": ["a.py"]}
+        )["task"]["id"]
+        cancelled = _post_json(server, "/api/tasks/cancel", {"id": first_id})
+        assert cancelled["status"] == "cancelling" and cancelled["slot_held"] is True
+        # The abandoned model call still owns the slot: the next task must not enter chat.
+        assert not second_entered.wait(timeout=0.8)
+        current = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}
+        assert current[first_id]["status"] == "running"
+        assert current[first_id]["stage"] == "cancelling" and current[first_id]["slot"] == "held"
+        assert current[second_id]["status"] == "queued"
+        assert _get_json(server, "/api/tasks")["queue"]["slot"] == "held"
+        assert len(calls) == 1
+        release.set()
+        done_first = _wait_for_task(server, first_id, {"cancelled"}, timeout=8)
+        assert done_first["stage"] == "cancelled_running" and done_first["slot"] == "released"
+        done_second = _wait_for_task(server, second_id, {"accepted"}, timeout=8)
+        assert done_second["status"] == "accepted"
+        assert order == ["first_entered", "first_finished", "second_entered"]
+        assert len(calls) == 2
+
+
+def test_cancel_queued_task_never_enters_chat_under_real_controller(tmp_path):
+    from local_coding_agent.controller import Controller
+
+    entered, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    class _Model:
+        def chat(self, messages, *, tools=None, response_format=None):
+            calls.append("chat")
+            entered.set()
+            release.wait(timeout=10)
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"status": "candidate", "summary": "ok", "patch": "", "checks": [], "risks": []}
+                    ),
+                }
+            }
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda profile, ws, cancel_event=None: Controller(
+            _Model(), ws, cancel_event=cancel_event
+        )
+        first_id = _post_json(
+            server, "/api/tasks", {"goal": "one", "files": ["a.py"]}
+        )["task"]["id"]
+        assert entered.wait(timeout=4)
+        second_id = _post_json(
+            server, "/api/tasks", {"goal": "two", "files": ["a.py"]}
+        )["task"]["id"]
+        cancelled = _post_json(server, "/api/tasks/cancel", {"id": second_id})
+        assert cancelled["status"] == "cancelled" and cancelled["cancel_mode"] == "queued"
+        release.set()
+        _wait_for_task(server, first_id, {"accepted"}, timeout=8)
+        time.sleep(0.5)
+        second = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[second_id]
+        assert second["status"] == "cancelled" and second["stage"] == "cancelled_queued"
+        assert calls == ["chat"]
+
+
+def test_task_persistence_failures_are_reported_and_preserve_existing_queue(tmp_path):
+    marker_check = PASS_CHECK
+    with DesktopServer(workspace=tmp_path) as server:
+        server._task_stop.set()
+        if server._task_thread is not None:
+            server._task_thread.join(timeout=2.0)
+            server._task_thread = None
+        queued = _post_json(
+            server, "/api/tasks", {"goal": "queued", "files": ["a.py"], "checks": [marker_check]}
+        )
+        assert queued["status"] == "queued"
+        queued_id = queued["task"]["id"]
+        with server.task_queue_lock:
+            server.save_task({
+                "id": "task-failed-old",
+                "goal": "old failure",
+                "files": ["a.py"],
+                "checks": [marker_check],
+                "profile": "qwen2.5-coder",
+                "status": "failed",
+                "created_at": time.time(),
+                "started_at": time.time(),
+                "finished_at": time.time(),
+                "summary": "",
+                "patch": "",
+                "checks_results": [],
+                "error": "boom",
+            })
+        baseline = server.tasks_file.read_bytes()
+        original_write = server._atomic_write_json
+
+        def fail_write(path, value):
+            raise PersistenceError("synthetic disk unavailable")
+
+        server._atomic_write_json = fail_write
+
+        submitted = _post_json(
+            server, "/api/tasks", {"goal": "new", "files": ["a.py"], "checks": [marker_check]}
+        )
+        assert submitted["status"] == "failed" and "persist" in submitted["error"].lower()
+        assert server.tasks_file.read_bytes() == baseline
+        assert len(server.load_tasks()) == 2
+
+        retried = _post_json(server, "/api/tasks/retry", {"id": "task-failed-old"})
+        assert retried["status"] == "failed" and "persist" in retried["error"].lower()
+        assert server.tasks_file.read_bytes() == baseline
+        assert len(server.load_tasks()) == 2
+
+        cancelled = _post_json(server, "/api/tasks/cancel", {"id": queued_id})
+        assert cancelled["status"] == "failed" and "persist" in cancelled["error"].lower()
+        assert server.tasks_file.read_bytes() == baseline
+        assert server.get_task(queued_id)["status"] == "queued"
+        with pytest.raises(PersistenceError):
+            server.update_task(queued_id, outcome="applied")
+        assert server.tasks_file.read_bytes() == baseline
+
+        # A directory in place of the task file must not produce a phantom queued record.
+        server.tasks_file = tmp_path / "tasks-dir"
+        server.tasks_file.mkdir()
+        server._atomic_write_json = original_write
+        rejected = _post_json(
+            server, "/api/tasks", {"goal": "cannot store", "files": ["a.py"], "checks": [marker_check]}
+        )
+        assert rejected["status"] == "failed"
+        assert server.get_task(rejected.get("task", {}).get("id", "")) is None
+
+
+def test_task_retry_refuses_goal_masked_by_desktop_storage(tmp_path):
+    calls = []
+
+    class _AcceptedController:
+        def run(self, task):
+            calls.append(task.goal)
+            return {"status": "accepted", "summary": "done", "patch": DIFF, "checks": []}
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        submitted = _post_json(
+            server,
+            "/api/tasks",
+            {
+                "goal": "fix config api_key=example-goal-secret",
+                "files": ["a.py"],
+                "checks": [PASS_CHECK],
+            },
+        )
+        task_id = submitted["task"]["id"]
+        record = _wait_for_task(server, task_id, {"accepted"})
+        assert "[REDACTED]" in record["goal"]
+        assert record["goal_redacted"] is True
+        assert calls == ["fix config api_key=[REDACTED]"]
+        retried = _post_json(server, "/api/tasks/retry", {"id": task_id})
+        assert retried["status"] == "failed"
+        assert "redacted goal or checks" in retried["error"]
+        assert len(calls) == 1
+        assert len(_get_json(server, "/api/tasks")["tasks"]) == 1
+
+
+def test_legacy_task_migration_write_failure_is_explicit_and_leaves_file_intact(tmp_path, monkeypatch):
+    legacy = [{
+        "id": "legacy-running",
+        "goal": "fix API_KEY=legacy-super-secret",
+        "summary": "token=legacy-summary-secret",
+        "files": ["a.py"],
+        "checks": [PASS_CHECK],
+        "profile": "qwen2.5-coder",
+        "status": "running",
+        "created_at": time.time(),
+        "started_at": time.time(),
+        "finished_at": None,
+        "patch": "",
+        "checks_results": [],
+        "error": "",
+    }]
+    tasks_file = tmp_path / ".local_agent_tasks.json"
+    tasks_file.write_text(json.dumps(legacy), encoding="utf-8")
+    original = tasks_file.read_bytes()
+
+    def fail_write(path, value):
+        raise PersistenceError("synthetic read-only legacy store")
+
+    monkeypatch.setattr(DesktopServer, "_atomic_write_json", staticmethod(fail_write))
+    with pytest.raises(PersistenceError):
+        DesktopServer(workspace=tmp_path)
+    assert tasks_file.read_bytes() == original  # no silent corruption or partial migration
+    assert "legacy-super-secret" in original.decode("utf-8")
+
+    monkeypatch.undo()
+    with DesktopServer(workspace=tmp_path) as server:
+        loaded = _get_json(server, "/api/tasks")["tasks"]
+        raw = tasks_file.read_text(encoding="utf-8")
+    assert "legacy-super-secret" not in raw and "legacy-summary-secret" not in raw
+    record = loaded[0]
+    assert record["id"] == "legacy-running"
+    assert record["status"] == "failed"
+    assert record["slot_released_at"] is not None
+    assert record["goal_redacted"] is True
+    assert "[REDACTED]" in record["goal"]
+
+
+def test_task_snapshot_for_sensitive_filename_survives_storage_redaction(tmp_path):
+    (tmp_path / "secret.py").write_text("VALUE = 1\n", encoding="utf-8")
+    patch = (
+        "diff --git a/secret.py b/secret.py\n--- a/secret.py\n+++ b/secret.py\n"
+        "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    )
+
+    class _AcceptedController:
+        def run(self, task):
+            return {"status": "accepted", "summary": "done", "patch": patch, "checks": []}
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        task_id = _post_json(
+            server, "/api/tasks", {"goal": "edit secret.py", "files": ["secret.py"], "checks": [PASS_CHECK]}
+        )["task"]["id"]
+        record = _wait_for_task(server, task_id, {"accepted"})
+        assert isinstance(record["snapshot"], dict)
+        assert record["snapshot"]["secret.py"] not in (None, "unreadable", "unsafe_link")
+        assert record["snapshot"]["secret.py"] != "[REDACTED]"
+        applied = _post_json(
+            server,
+            "/api/apply",
+            {"patch": patch, "files": ["secret.py"], "checks": [PASS_CHECK], "task_id": task_id},
+        )
+        assert applied["status"] == "applied"
+        assert (tmp_path / "secret.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+
 def test_task_submit_aliases_and_tasks_route(tmp_path):
     class _AcceptedController:
         def run(self, task):
@@ -192,12 +470,21 @@ def test_task_list_marks_accepted_patch_awaiting_verification_and_keeps_outcome(
         assert after_rollback["outcome"] == "rolled_back"
         assert after_rollback["stage"] == "rolled_back"
         assert after_rollback["workspace_state"] == "original"
+        assert after_rollback["freshness"] == "current"
 
-        # Stored freshness is surfaced as observed, never invented.
-        with server.task_queue_lock:
-            server.update_task(task_id, freshness="stale")
+        # Freshness is recomputed from recorded inputs: change the file on disk without update_task.
+        (tmp_path / "a.py").write_text("x = 99\n", encoding="utf-8")
         listed = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
         assert listed["freshness"] == "stale"
+        rejected = _post_json(
+            server,
+            "/api/apply",
+            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id},
+        )
+        assert rejected["status"] == "rejected" and rejected["error_kind"] == "stale_workspace"
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 99\n"
+        after_reject = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+        assert after_reject["outcome"] == "rolled_back"
 
 
 def test_apply_with_ghost_task_id_does_not_mark_previous_task_rolled_back(tmp_path):
@@ -228,22 +515,28 @@ def test_apply_with_ghost_task_id_does_not_mark_previous_task_rolled_back(tmp_pa
             "/api/apply",
             {"patch": DIFF_B, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": "task-ghost"},
         )
-        assert ghost["status"] == "applied"
-        assert "Unknown task id" in ghost["task_update_error"]
-        assert server.last_applied_task_id is None
-
-        rolled = _post_json(server, "/api/rollback", {})
-        assert rolled["status"] == "rolled_back" and rolled["outcome"] == "rolled_back"
+        assert ghost["status"] == "rejected" and ghost["error_kind"] == "unknown_task"
+        assert "Unknown task id" in ghost["error"]
         assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+        assert server.last_applied_task_id == task_id
+        assert "task-ghost" not in {t["id"] for t in _get_json(server, "/api/tasks")["tasks"]}
 
         after = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
         assert after["outcome"] == "applied" and after["stage"] == "applied"
         assert after["workspace_state"] == before["workspace_state"]
 
+        rolled = _post_json(server, "/api/rollback", {})
+        assert rolled["status"] == "rolled_back" and rolled["outcome"] == "rolled_back"
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+
 
 def test_apply_with_running_task_id_does_not_record_outcome(tmp_path):
     _git_repo(tmp_path)
     gate = threading.Event()
+    marker = "ran.marker"
+    marker_check = (
+        f'"{sys.executable}" -c "from pathlib import Path; Path(\'{marker}\').write_text(\'1\')"'
+    )
 
     class _BlockingController:
         def run(self, task):
@@ -252,21 +545,103 @@ def test_apply_with_running_task_id_does_not_record_outcome(tmp_path):
 
     with DesktopServer(workspace=tmp_path) as server:
         server.controller_factory = lambda *a, **k: _BlockingController()
-        task_id = _post_json(server, "/api/tasks", {"goal": "busy", "files": ["a.py"]})["task"]["id"]
+        task_id = _post_json(
+            server,
+            "/api/tasks",
+            {"goal": "busy", "files": ["a.py"], "checks": [marker_check]},
+        )["task"]["id"]
         _wait_for_task(server, task_id, {"running"})
         applied = _post_json(
             server,
             "/api/apply",
-            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id},
+            {"patch": DIFF, "files": ["a.py"], "checks": [marker_check], "task_id": task_id},
         )
-        assert applied["status"] == "applied"
-        assert "still running" in applied["task_update_error"]
+        assert applied["status"] == "rejected" and applied["error_kind"] == "task_not_ready"
+        assert "still running" in applied["error"]
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert not (tmp_path / marker).exists()
         assert server.last_applied_task_id is None
         record = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
-        assert not record.get("outcome")
+        assert record["status"] == "running" and not record.get("outcome")
         gate.set()
         finished = _wait_for_task(server, task_id, {"accepted"})
         assert not finished.get("outcome")
+        assert not (tmp_path / marker).exists()
+
+
+def test_task_apply_rejects_substituted_inputs_policy_and_out_of_hunk_changes(tmp_path):
+    _git_repo(tmp_path)
+    (tmp_path / "a.py").write_text("x = 1\nkeep = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=False)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base2"],
+        cwd=tmp_path,
+        check=False,
+    )
+    marker = "check.marker"
+    marker_check = (
+        f'"{sys.executable}" -c "from pathlib import Path; Path(\'{marker}\').write_text(\'1\')"'
+    )
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    )
+
+    class _AcceptedController:
+        def run(self, task):
+            return {"status": "accepted", "summary": "done", "patch": patch, "checks": []}
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        task_id = _post_json(
+            server,
+            "/api/tasks",
+            {"goal": "change x", "files": ["a.py"], "checks": [marker_check]},
+        )["task"]["id"]
+        _wait_for_task(server, task_id, {"accepted"})
+        base_body = {
+            "patch": patch,
+            "files": ["a.py"],
+            "checks": [marker_check],
+            "task_id": task_id,
+        }
+        cases = [
+            ("files", {**base_body, "files": ["a.py", "other.py"]}, "task_version_mismatch"),
+            ("checks", {**base_body, "checks": [PASS_CHECK]}, "task_version_mismatch"),
+            ("patch", {**base_body, "patch": patch.replace("+x = 2", "+x = 9")}, "task_version_mismatch"),
+            (
+                "policy",
+                {**base_body, "allow_test_edits": True, "test_files": ["tests/test_a.py"]},
+                "task_policy_mismatch",
+            ),
+        ]
+        before = (tmp_path / "a.py").read_bytes()
+        for name, body, kind in cases:
+            rejected = _post_json(server, "/api/apply", body)
+            assert rejected["status"] == "rejected", name
+            assert rejected["error_kind"] == kind, (name, rejected)
+            assert (tmp_path / "a.py").read_bytes() == before, name
+            assert not (tmp_path / marker).exists(), name
+            assert server.last_applied_task_id is None, name
+            current = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+            assert not current.get("outcome"), name
+
+        # Input change outside the hunk context invalidates the recorded proposal version.
+        (tmp_path / "a.py").write_text("x = 1\nkeep = 2\n", encoding="utf-8")
+        stale = _post_json(server, "/api/apply", base_body)
+        assert stale["status"] == "rejected" and stale["error_kind"] == "stale_workspace"
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\nkeep = 2\n"
+        assert not (tmp_path / marker).exists()
+
+        # Direct apply without task_id remains available and verified.
+        direct = _post_json(
+            server,
+            "/api/apply",
+            {"patch": patch, "files": ["a.py"], "checks": [marker_check]},
+        )
+        assert direct["status"] == "applied"
+        assert (tmp_path / "a.py").read_text(encoding="utf-8").startswith("x = 2\n")
+        assert (tmp_path / marker).exists()
 
 
 def test_task_retry_reuses_checks_and_preserves_previous_diagnosis(tmp_path):
@@ -591,14 +966,30 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
         backend: 'ollama', status: 'running', stage: 'cancelling', slot: 'held', cancelling: true,
         started_at: 1,
       }};
+      const maskedTask = {{
+        id: 'task-masked', goal: 'masked patch', files: ['a.py'], checks: ['pytest'],
+        profile: 'qwen2.5-coder', status: 'accepted', slot: 'released', stage: 'awaiting_verification',
+        patch_masked: true, patch: '--- a/a.py\\n+++ b/a.py\\n@@ -1 +1 @@\\n-x\\n+[REDACTED]\\n',
+      }};
+      const redactedChecksTask = {{
+        id: 'task-redacted-checks', goal: 'masked command', files: ['a.py'], checks: ['API_KEY=[REDACTED]'],
+        profile: 'qwen2.5-coder', status: 'accepted', slot: 'released', stage: 'awaiting_verification',
+        checks_redacted: true, patch: '--- a/a.py\\n+++ b/a.py\\n@@ -1 +1 @@\\n-x\\n+y\\n',
+      }};
       const xssTask = {{
         id: {json.dumps(xss_id)}, goal: 'xss', files: ['a.py'], checks: [], profile: 'qwen2.5-coder',
         status: 'failed', error: 'nope',
       }};
-      TASKS = [failedTask, awaitingTask, acceptedTask, cancellingTask, xssTask];
+      TASKS = [failedTask, awaitingTask, acceptedTask, cancellingTask, maskedTask, redactedChecksTask, xssTask];
       TASK_QUEUE = {{ running: 'task-cancel', queued: [], slot: 'held' }};
       renderTaskQueue();
       const listHtml = elements.taskQueueList.innerHTML;
+      TASKS = [maskedTask, redactedChecksTask];
+      await applyQueuedTask('task-masked');
+      const maskedToast = elements.toastText.textContent;
+      await applyQueuedTask('task-redacted-checks');
+      const redactedToast = elements.toastText.textContent;
+      const guardedApplies = fetchCalls.filter(c => c.url === '/api/apply').length;
 
       const retryTask = {{
         id: 'task-prev', goal: 'fix a.py', files: ['a.py'], checks: ['python -c pass'],
@@ -650,7 +1041,7 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
       }};
 
       console.log(JSON.stringify({{
-        listHtml, form, retryCall, reset, emptyRollback,
+        listHtml, form, retryCall, reset, emptyRollback, maskedToast, redactedToast, guardedApplies,
         observation: taskObservationText(acceptedTask),
         previous: previousAttemptHtml({{ previous_attempt: {{ id: 'task-prev', status: 'failed', error: 'boom', profile: 'qwen2.5-coder', checks_results: [{{ command: 'pytest', passed: false, exit_code: 1 }}] }} }}),
       }}));
@@ -671,6 +1062,13 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
     assert "test edits: tests/test_a.py" in html_list and "redacted secrets 3" in html_list
     assert 'aria-label="Retry task task-done"' in html_list
     assert 'data-task-action="cancel" data-task-id="task-cancel" class="btn" disabled>Cancelling…' in html_list
+    assert "Patch is masked in storage; the exact original is unavailable." in html_list
+    assert "Checks are redacted; masked commands cannot be executed." in html_list
+    assert 'data-task-action="apply" data-task-id="task-masked" class="btn btn--pass" disabled' in html_list
+    assert 'data-task-action="apply" data-task-id="task-redacted-checks" class="btn btn--pass" disabled' in html_list
+    assert out["guardedApplies"] == 0
+    assert "patch is masked" in out["maskedToast"].lower()
+    assert "checks are redacted" in out["redactedToast"].lower()
     tags = re.findall(r"<[^>]+>", html_list)
     assert not any(re.search(r"""\son(?:click|mouseover|onerror)\s*=\s*["']""", tag) for tag in tags)
     expected_attr = xss_id.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;")

@@ -1,7 +1,7 @@
 {
   "name": "repeated_search_text",
-  "description": "Three identical search_text calls: first executes, second gets a repeat hint, third trips the duplicate guard.",
-  "source": "cleaned from C106 holdout END_035 duplicate search_text failure",
+  "description": "Three identical search_text calls: the first executes, the second gets a repeat hint, and the third trips the duplicate guard with duplicate_tool_call.",
+  "source": "synthetic fixture",
   "tags": ["repeated_search_text", "duplicate_tool_call"],
   "task": {
     "id": "replay-repeated-search",
@@ -40,9 +40,16 @@
   "expected": {
     "status": "failed",
     "error_kind": "duplicate_tool_call",
+    "error_message_contains": "repeated tool call: search_text",
     "model_calls": 3,
+    "patch_equals": "",
     "audit_events_include": ["tool_call_repeat_instruction"],
-    "audit_counts": {"tool_call": 1, "tool_call_repeat_instruction": 1},
-    "messages_include": ["repeat gives no new information"]
+    "audit_counts": {"tool_call": 1, "tool_call_repeat_instruction": 1, "tool_result": 2},
+    "scratch_runs": 0,
+    "executor_calls": {"search_text": 1},
+    "turn_messages": [
+      {"turn": 2, "role": "tool", "tool_name": "search_text", "contains": ["VALUE = 1"]},
+      {"turn": 3, "role": "tool", "tool_name": "search_text", "contains": ["repeat gives no new information"]}
+    ]
   }
 }

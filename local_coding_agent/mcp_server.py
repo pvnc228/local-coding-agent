@@ -47,8 +47,8 @@ class _AsyncExecutionGate:
     def __init__(self, runtime_gate: SharedExecutionGate) -> None:
         self._runtime_gate = runtime_gate
 
-    async def run(self, function, *args):
-        return await asyncio.to_thread(self._runtime_gate.run, function, *args)
+    async def run(self, function, *args, **kwargs):
+        return await asyncio.to_thread(self._runtime_gate.run, function, *args, **kwargs)
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -163,6 +163,7 @@ if BaseModel is not None:
         canonical = {
             "request_id": preview.get("request_id"),
             "workspace_ref": preview.get("workspace_ref"),
+            "version": preview.get("version", ""),
             "status": preview.get("status"),
             "summary": preview.get("summary", ""),
             "files": preview.get("files", []),
@@ -187,6 +188,9 @@ if BaseModel is not None:
             raise ValueError("proposal preview is not an accepted proposal")
         if preview.get("request_id") != request_id or preview.get("workspace_ref") != workspace_ref:
             raise ValueError("proposal preview identity does not match the apply request")
+        raw_version = preview.get("version")
+        if not isinstance(raw_version, str) or not raw_version.strip():
+            raise ValueError("proposal preview version is unavailable")
         if not isinstance(preview.get("files"), list):
             raise ValueError("proposal preview files are unavailable")
         if not isinstance(preview.get("checks"), list):
@@ -465,11 +469,13 @@ def _register_apply_proposal(server, service: DelegationService, execution_gate:
         elif isinstance(confirmation, CancelledElicitation):
             result = {"status": "rejected", "error": {"kind": "apply_cancelled", "message": "apply was cancelled"}}
         elif isinstance(confirmation, AcceptedElicitation) and confirmation.data.confirm is True:
+            preview_version: str | None = None
             try:
                 preview = _require_apply_preview(
                     service.proposal_preview(_CALLER_ID, workspace_ref, request_id), request_id, workspace_ref
                 )
                 expected_digest = _proposal_digest(preview)
+                preview_version = preview["version"]
             except (AttributeError, TypeError, ValueError) as error:
                 result = {
                     "status": "failed",
@@ -502,13 +508,19 @@ def _register_apply_proposal(server, service: DelegationService, execution_gate:
                         "status": "failed",
                         "error": {
                             "kind": "apply_confirmation_mismatch",
-                            "message": "confirmation does not match the current proposal preview",
+                            "message": (
+                                "confirmation does not match the current proposal preview; "
+                                "request a new confirmation"
+                            ),
                         },
                         "applied": False,
                     }
                 else:
                     try:
-                        result = await execution_gate.run(service.apply, _CALLER_ID, workspace_ref, request_id)
+                        result = await execution_gate.run(
+                            service.apply, _CALLER_ID, workspace_ref, request_id,
+                            expected_version=preview_version,
+                        )
                     except ExecutionOverload:
                         result = {
                             "status": "failed",

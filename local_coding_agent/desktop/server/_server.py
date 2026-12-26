@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
 
+from ...controller._post_apply import files_snapshot
 from ...profiles import get_profile
 from ...redaction import redact_data
 from ...stats import DelegationStats
@@ -35,9 +36,13 @@ from ._models import (
 
 # How often the background task worker polls the store for queued records.
 _TASK_POLL_INTERVAL = 0.3
+# Bounded wait for an abandoned model call to finish before the slot is released.
+_TASK_COMPLETION_WAIT_SECONDS = 120.0
 # shortcut: raw patch/checks and file paths stay verbatim in workspace JSON so
 # Apply/retry work; transcripts, goals, summaries, errors and check output are masked before save.
-_TASK_STORAGE_PRESERVE_KEYS = frozenset({"patch", "checks", "files", "test_files_policy"})
+_TASK_STORAGE_PRESERVE_KEYS = frozenset(
+    {"patch", "checks", "files", "test_files_policy", "snapshot"}
+)
 _SESSION_STORAGE_PRESERVE_KEYS = frozenset(
     {"patch", "checks", "files", "test_files", "test_files_policy"}
 )
@@ -57,6 +62,15 @@ def _redact_storage_record(
         prior = record.get("redacted_secrets", 0)
         base = int(prior) if isinstance(prior, int) and prior > 0 else 0
         cleaned["redacted_secrets"] = base + redacted
+    return cleaned
+
+
+def _sanitize_task_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned = _redact_storage_record(record, _TASK_STORAGE_PRESERVE_KEYS)
+    if record.get("goal_redacted") is True or cleaned.get("goal") != record.get("goal"):
+        cleaned["goal_redacted"] = True
+    if record.get("checks_redacted") is True or cleaned.get("checks") != record.get("checks"):
+        cleaned["checks_redacted"] = True
     return cleaned
 
 
@@ -198,7 +212,7 @@ class DesktopServer:
 
     @staticmethod
     def _atomic_write_json(path: Path, value: Any) -> None:
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
             temporary.replace(path)
@@ -212,38 +226,32 @@ class DesktopServer:
     # ---- Background task queue store (newest first, capped at 100) ----
 
     def load_tasks(self) -> list[dict[str, Any]]:
-        if self.tasks_file.exists():
-            try:
-                data = json.loads(self.tasks_file.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    if not self._legacy_tasks_checked:
-                        self._legacy_tasks_checked = True
-                        sanitized = [
-                            _redact_storage_record(t, _TASK_STORAGE_PRESERVE_KEYS)
-                            if isinstance(t, Mapping)
-                            else t
-                            for t in data
-                        ]
-                        if sanitized != data:
-                            self._write_tasks(sanitized)
-                        return sanitized
-                    return data
-            except Exception:
-                pass
-        return []
+        if not self.tasks_file.exists():
+            return []
+        try:
+            data = json.loads(self.tasks_file.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        if self._legacy_tasks_checked:
+            return data
+        sanitized = [_sanitize_task_record(t) if isinstance(t, Mapping) else t for t in data]
+        if sanitized != data:
+            # Raises PersistenceError on failure; the checked flag stays False so a
+            # later read retries the migration instead of returning raw on-disk data.
+            self._write_tasks(sanitized)
+        else:
+            self._legacy_tasks_checked = True
+        return sanitized
 
     def _write_tasks(self, tasks: list[dict[str, Any]]) -> None:
-        try:
-            sanitized = [
-                _redact_storage_record(t, _TASK_STORAGE_PRESERVE_KEYS)
-                if isinstance(t, Mapping)
-                else t
-                for t in tasks[:100]
-            ]
-            self.tasks_file.write_text(json.dumps(sanitized, indent=2, ensure_ascii=False), encoding="utf-8")
-            self._legacy_tasks_checked = True
-        except Exception:
-            pass
+        sanitized = [
+            _sanitize_task_record(t) if isinstance(t, Mapping) else t
+            for t in tasks[:100]
+        ]
+        self._atomic_write_json(self.tasks_file, sanitized)
+        self._legacy_tasks_checked = True
 
     def save_task(self, task: dict[str, Any]) -> dict[str, Any]:
         tasks = [t for t in self.load_tasks() if t.get("id") != task.get("id")]
@@ -300,28 +308,36 @@ class DesktopServer:
         restarts, so anything left queued is simply picked up next start().
         """
         while not self._task_stop.wait(_TASK_POLL_INTERVAL):
-            with self.task_queue_lock:
-                queued = [t for t in self.load_tasks() if t.get("status") == "queued"]
-                record = dict(queued[-1]) if queued else None  # newest-first -> last is oldest
+            try:
+                with self.task_queue_lock:
+                    queued = [t for t in self.load_tasks() if t.get("status") == "queued"]
+                    record = dict(queued[-1]) if queued else None  # newest-first -> last is oldest
+            except Exception:
+                continue  # storage error: keep polling until the store recovers
             if record is None:
                 continue
             try:
                 self._execute_task(record)
             except Exception as error:  # never let the worker thread die
-                with self.task_queue_lock:
-                    now = time.time()
-                    self.update_task(
-                        record["id"],
-                        status="failed",
-                        finished_at=now,
-                        slot_released_at=now,
-                        error=str(error),
-                    )
+                try:
+                    with self.task_queue_lock:
+                        now = time.time()
+                        self.update_task(
+                            record["id"],
+                            status="failed",
+                            finished_at=now,
+                            slot_released_at=now,
+                            error=str(error),
+                        )
+                except Exception:
+                    pass
 
     def _execute_task(self, record: dict[str, Any]) -> None:
         """Run one delegated task proposal-only and store the outcome."""
         task_id = record["id"]
         cancel_event = _make_cancel_event()
+        completion_event = threading.Event()
+        snapshot: dict[str, str | None] | None = None
         with self.task_queue_lock:
             current = self.get_task(task_id)
             if current is None or current.get("status") != "queued":
@@ -349,6 +365,7 @@ class DesktopServer:
                         },
                     )
                 return
+            snapshot = files_snapshot(self.workspace, files)
             envelope = TaskEnvelope(
                 id=task_id,
                 goal=record["goal"],
@@ -365,7 +382,15 @@ class DesktopServer:
                 self.workspace,
                 cancel_event=cancel_event,
             )
+            try:
+                controller.completion_event = completion_event
+            except Exception:
+                pass
             result = controller.run(envelope) or {}
+            if not getattr(controller, "_tracks_completion", False):
+                completion_event.set()
+            else:
+                completion_event.wait(timeout=_TASK_COMPLETION_WAIT_SECONDS)
             with self.task_queue_lock:
                 if cancel_event.is_set():
                     final_status = "cancelled"
@@ -410,6 +435,7 @@ class DesktopServer:
                     "test_files": [
                         str(name) for name in result_test_files if isinstance(name, str) and name
                     ] if isinstance(result_test_files, list) else [],
+                    "snapshot": snapshot,
                 }
                 if isinstance(result_redacted, int) and result_redacted > 0:
                     prior = record.get("redacted_secrets", 0)
@@ -417,13 +443,17 @@ class DesktopServer:
                     task_fields["redacted_secrets"] = base + result_redacted
                 self.update_task(task_id, **task_fields)
         except Exception as error:
-            with self.task_queue_lock:
-                status = "cancelled" if cancel_event.is_set() else "failed"
-                now = time.time()
-                self.update_task(
-                    task_id, status=status, finished_at=now, slot_released_at=now, error=str(error)
-                )
+            try:
+                with self.task_queue_lock:
+                    status = "cancelled" if cancel_event.is_set() else "failed"
+                    now = time.time()
+                    self.update_task(
+                        task_id, status=status, finished_at=now, slot_released_at=now, error=str(error)
+                    )
+            except Exception:
+                pass
         finally:
+            completion_event.set()
             with self.task_queue_lock:
                 self._task_events.pop(task_id, None)
 

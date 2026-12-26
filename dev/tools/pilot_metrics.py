@@ -1,9 +1,9 @@
-"""Offline metrics for C106 pilot / holdout run artifacts (S31, S32).
+"""Offline metrics for local-model pilot / holdout run artifacts.
 
 Standard library only; never starts a model server.
 
 Supported inputs (a file or directory, repeated):
-  * c106-five layout: ``results/<task>.try<N>.json`` plus optional
+  * trial layout: ``results/<task>.try<N>.json`` plus optional
     ``<task>.try<N>.time`` and ``hints/<task>.try<N>.txt``;
   * holdout layout: ``runs-clean/<task>-a<N>.json`` (or any directory of
     JSON records wrapping a controller ``result``);
@@ -72,7 +72,7 @@ def normalize_hint_kind(value: Any) -> str:
     """Normalize an explicit hint kind; unknown non-empty kinds are preserved.
 
     Keeping unknown explicit values (e.g. ``manual_note``) visible in the
-    S32 breakdown is preferable to silently folding them into ``none``.
+    hint breakdown is preferable to silently folding them into ``none``.
     """
     if value is None:
         return "none"
@@ -100,8 +100,8 @@ def classify_hint_kind(text: Any) -> str:
     ):
         return "oracle"
     # Helper lookup must win over generic code examples, but a hint that merely
-    # mentions an existing helper call (e.g. Generic.AddEnchantmentBlock) is an
-    # API example, not a helper snippet.
+    # mentions an existing helper call (e.g. Worker.Run(...)) is an API example,
+    # not a helper snippet.
     if "helper call" not in lower and (
         "helper in the same core" in lower
         or "use the helper" in lower
@@ -116,10 +116,7 @@ def classify_hint_kind(text: Any) -> str:
         "=>" in raw
         or re.search(r"\bnew\s+[A-Z]\w*(?:\.\w+)*\s*\(", raw)
         or re.search(r"\b[A-Z]\w*(?:\.\w+)*\.[A-Z]\w*\s*\(", raw)
-        or re.search(
-            r"\b(?:PowerTask|DeathrattleTask|Battlecry|Trigger|SingleTask)\s*=",
-            raw,
-        )
+        or re.search(r"\b[A-Z][a-z][A-Za-z0-9_]*\s*=(?!=)", raw)
     ):
         return "api_example"
     return "direction"
@@ -571,7 +568,7 @@ def format_summary(metrics: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Summarize C106 pilot/holdout run artifacts without live models."
+        description="Summarize local-model pilot and holdout run artifacts without live models."
     )
     parser.add_argument("paths", nargs="+", help="Run directories or JSON record files")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
@@ -579,10 +576,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         runs = collect_runs(args.paths)
     except (OSError, ValueError) as error:
-        print(f"c106_metrics: error reading artifacts: {error}", file=sys.stderr)
+        print(f"pilot_metrics: error reading artifacts: {error}", file=sys.stderr)
         return 2
     if not runs:
-        print("c106_metrics: no run records found", file=sys.stderr)
+        print("pilot_metrics: no run records found", file=sys.stderr)
         return 1
     metrics = compute_metrics(runs)
     if args.json:

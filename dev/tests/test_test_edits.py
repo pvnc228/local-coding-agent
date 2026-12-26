@@ -138,11 +138,24 @@ def test_explicit_test_files_paths_are_normalized(explicit):
     assert is_test_file("src/helper.py", [explicit])
 
 
-def test_explicit_test_files_supports_globs_and_directories():
-    assert is_test_file("pkg/foo_spec.py", ["*_spec.py"])
-    assert is_test_file("tests/nested/a.py", ["tests/"])
-    assert is_test_file("tests/nested/a.py", ["tests\\"])
+def test_explicit_test_files_supports_globs_and_directories(monkeypatch):
+    from local_coding_agent import test_policy
+
+    assert not is_test_file("qa/custom.py")
+    assert is_test_file("qa/custom.py", ["qa/"])
+    assert is_test_file("qa/custom.py", ["qa\\"])
+    assert is_test_file("qa/custom.py", ["qa/*.py"])
+    assert is_test_file("qa/custom.py", ["qa\\*.py"])
+    assert is_test_file("qa/nested/custom.py", ["qa/"])
+    assert not is_test_file("src/custom.py", ["qa/", "qa/*.py"])
     assert not is_test_file("src/helper.py", ["*_spec.py"])
+
+    # Positive assertions must exercise explicit rules, not merely built-in heuristics.
+    monkeypatch.setattr(test_policy, "_matches_explicit", lambda *args, **kwargs: False)
+    assert not is_test_file("qa/custom.py", ["qa/"])
+    assert not is_test_file("qa/custom.py", ["qa\\"])
+    assert not is_test_file("qa/custom.py", ["qa/*.py"])
+    assert not is_test_file("qa/custom.py", ["qa\\*.py"])
 
 
 def test_task_envelope_rejects_unsafe_test_files_like_backslash_parent():
@@ -234,6 +247,12 @@ def test_delegator_splits_and_plan_steps_preserve_test_edit_fields():
 
 
 def test_generic_pytest_command_counts_as_syntactically_independent(tmp_path):
+    """Documented syntactic limit: a generic pytest command does not name the changed test file.
+
+    It can still pass when the model pushes a failing assert toward a tautology.
+    The host owns check meaningfulness; policy only rejects checks that explicitly
+    target a changed test file. Meaningful independent checks are covered below.
+    """
     tests = tmp_path / "tests"
     tests.mkdir()
     (tests / "test_a.py").write_text("def test_a():\n    assert 1 == 2\n", encoding="utf-8")
@@ -250,6 +269,7 @@ def test_generic_pytest_command_counts_as_syntactically_independent(tmp_path):
 
     assert result["status"] == "accepted", result.get("validation")
     assert result["test_edits"] is True
+    assert "assert 1 == 2" in (tmp_path / "tests/test_a.py").read_text(encoding="utf-8")
 
 
 def test_delegation_service_preview_reports_test_edits(tmp_path):
@@ -276,6 +296,374 @@ def test_delegation_service_preview_reports_test_edits(tmp_path):
     preview = service.proposal_preview("caller", "fixture", "r-test")
     assert preview["test_edits"] is True
     assert preview["test_files"] == ["tests/test_a.py"]
+
+
+def _multi_edit_candidate(edits: list[dict]) -> dict:
+    return {
+        "message": {
+            "role": "assistant",
+            "content": json.dumps(
+                {
+                    "status": "candidate",
+                    "summary": "test edit",
+                    "edits": edits,
+                    "checks": [],
+                    "risks": [],
+                }
+            ),
+        }
+    }
+
+
+@pytest.mark.parametrize("strategy", ["single", "per_file", "by_files", "plan"])
+def test_composite_strategies_report_test_edits_after_patch_merge(tmp_path, strategy):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+
+    (tmp_path / "test_value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    check = f'"{sys.executable}" -c "from test_value import VALUE; assert VALUE == 2"'
+    edit = _multi_edit_candidate(
+        [{"file": "test_value.py", "search": "VALUE = 1", "replace": "VALUE = 2"}]
+    )
+    responses = [edit]
+    if strategy == "plan":
+        responses = [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "steps": [
+                                {
+                                    "goal": "edit test",
+                                    "files": ["test_value.py"],
+                                    "check": check,
+                                }
+                            ]
+                        }
+                    ),
+                }
+            },
+            edit,
+        ]
+    model = ScriptedModel(responses)
+    service = DelegationService({"fixture": tmp_path}, model_factory=lambda profile: model)
+    request = DelegationRequest(
+        request_id=f"r-{strategy}",
+        workspace_ref="fixture",
+        model_profile="qwen2.5-1.5b",
+        strategy=strategy,
+        task=TaskEnvelope(
+            id="t",
+            goal="edit test",
+            files=("test_value.py",),
+            checks=(check,),
+            allow_test_edits=True,
+        ),
+    )
+    result = service.delegate("caller", request)
+    assert result["status"] == "accepted", result.get("error")
+    assert result["test_edits"] is True
+    assert result["test_files"] == ["test_value.py"]
+    preview = service.proposal_preview("caller", "fixture", f"r-{strategy}")
+    assert preview["test_edits"] is True
+    assert preview["test_files"] == ["test_value.py"]
+    assert "VALUE = 2" in preview["patch"]
+    assert (tmp_path / "test_value.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_tests_strategy_reports_test_edits_after_combining_children(tmp_path):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+
+    (tmp_path / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "check_test.py").write_text(
+        "from value import VALUE\n\n"
+        "def test_one():\n    assert VALUE == 2\n\n"
+        "def test_two():\n    assert VALUE == 2\n",
+        encoding="utf-8",
+    )
+    (tests / "extra_test.py").write_text("VALUE = 1\n", encoding="utf-8")
+    check = "python -m pytest -q tests/check_test.py"
+    failing_value = _multi_edit_candidate(
+        [{"file": "value.py", "search": "VALUE = 1", "replace": "VALUE = 0"}]
+    )
+    first_child = _multi_edit_candidate(
+        [
+            {"file": "value.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+            {"file": "tests/extra_test.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+        ]
+    )
+    second_child = _multi_edit_candidate(
+        [{"file": "tests/extra_test.py", "search": "VALUE = 2", "replace": "VALUE = 3"}]
+    )
+    model = ScriptedModel([failing_value, failing_value, first_child, second_child])
+    service = DelegationService({"fixture": tmp_path}, model_factory=lambda profile: model)
+    request = DelegationRequest(
+        request_id="r-tests",
+        workspace_ref="fixture",
+        model_profile="qwen2.5-1.5b",
+        strategy="tests",
+        repair_rounds=1,
+        task=TaskEnvelope(
+            id="t",
+            goal="fix value",
+            files=("value.py", "tests/extra_test.py"),
+            checks=(check,),
+            allow_test_edits=True,
+        ),
+    )
+    result = service.delegate("caller", request)
+    assert result["status"] == "accepted", result.get("error")
+    assert result["strategy"] == "tests"
+    assert len(result.get("children", [])) == 2
+    assert result["test_edits"] is True
+    assert result["test_files"] == ["tests/extra_test.py"]
+    assert "VALUE = 0" not in result["patch"]
+    assert "VALUE = 9" not in result["patch"]
+    preview = service.proposal_preview("caller", "fixture", "r-tests")
+    assert preview["test_edits"] is True
+    assert preview["test_files"] == ["tests/extra_test.py"]
+    assert (tmp_path / "value.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert (tmp_path / "tests" / "extra_test.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_cli_and_mcp_delegate_expose_composite_test_edit_fields(tmp_path, monkeypatch, capsys):
+    import asyncio
+    import contextlib
+    import io
+    from unittest import mock
+
+    from local_coding_agent.cli import handle_subcommand
+    from local_coding_agent.cli._parser import build_parser
+    from local_coding_agent.mcp_server import build_server
+    from local_coding_agent.service import DelegationService
+
+    (tmp_path / "test_value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    check = f'"{sys.executable}" -c "from test_value import VALUE; assert VALUE == 2"'
+    edit = _multi_edit_candidate(
+        [{"file": "test_value.py", "search": "VALUE = 1", "replace": "VALUE = 2"}]
+    )
+    task_payload = {
+        "id": "t",
+        "goal": "edit test",
+        "files": ["test_value.py"],
+        "checks": [check],
+        "allow_test_edits": True,
+    }
+
+    with mock.patch("local_coding_agent.cli._handlers.build_client", return_value=ScriptedModel([edit])), \
+         mock.patch("local_coding_agent.cli._handlers.append_stats"), \
+         mock.patch("local_coding_agent.cli._handlers._persist_proposal"), \
+         contextlib.redirect_stdout(io.StringIO()) as buf:
+        code = handle_subcommand(
+            build_parser().parse_args(
+                [
+                    "delegate", "--task", json.dumps(task_payload), "--workspace", str(tmp_path),
+                    "--strategy", "per_file", "--json",
+                ]
+            )
+        )
+    assert code == 0
+    cli_payload = json.loads(buf.getvalue())
+    assert cli_payload["status"] == "accepted"
+    assert cli_payload["test_edits"] is True
+    assert cli_payload["test_files"] == ["test_value.py"]
+
+    service = DelegationService(
+        {"fixture": tmp_path}, model_factory=lambda profile: ScriptedModel([edit])
+    )
+    server = build_server(service, enable_tasks=False)
+
+    async def run_mcp():
+        from mcp.client import Client
+
+        async with Client(server) as client:
+            return await client.call_tool(
+                "delegate_code",
+                {
+                    "request_id": "mcp-composite",
+                    "workspace_ref": "fixture",
+                    "model_profile": "qwen2.5-1.5b",
+                    "strategy": "per_file",
+                    "task": task_payload,
+                },
+            )
+
+    result = asyncio.run(run_mcp())
+    assert not result.is_error, result.structured_content
+    assert result.structured_content["test_edits"] is True
+    assert result.structured_content["test_files"] == ["test_value.py"]
+    preview = service.proposal_preview("mcp-stdio", "fixture", "mcp-composite")
+    assert preview["test_edits"] is True and preview["test_files"] == ["test_value.py"]
+
+    # The informed-consent confirmation must carry the merged test-edit fields too.
+    from mcp.client import Client
+    from mcp.types import ElicitResult
+
+    service2 = DelegationService(
+        {"fixture": tmp_path}, model_factory=lambda profile: ScriptedModel([edit])
+    )
+    server2 = build_server(service2, enable_tasks=True)
+
+    async def run_mcp2():
+        from local_coding_agent.service import DelegationRequest
+
+        delegated = service2.delegate(
+            "mcp-stdio",
+            DelegationRequest(
+                request_id="mcp-confirm",
+                workspace_ref="fixture",
+                model_profile="qwen2.5-1.5b",
+                strategy="per_file",
+                task=TaskEnvelope(
+                    id="t",
+                    goal="edit test",
+                    files=("test_value.py",),
+                    checks=(check,),
+                    allow_test_edits=True,
+                ),
+            ),
+        )
+        assert delegated["status"] == "accepted"
+        messages = []
+
+        async def decline(context, params):
+            messages.append(str(getattr(params, "message", "")))
+            return ElicitResult(action="decline")
+
+        async with Client(server2, elicitation_callback=decline) as client:
+            await client.call_tool(
+                "apply_proposal", {"request_id": "mcp-confirm", "workspace_ref": "fixture"}
+            )
+        return messages
+
+    messages = asyncio.run(run_mcp2())
+    assert messages and "test_edits: true" in messages[0]
+    assert "test_files: test_value.py" in messages[0]
+    assert (tmp_path / "test_value.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+@pytest.mark.parametrize("strategy", ["plan", "tests"])
+def test_cli_and_mcp_composite_plan_and_tests_expose_merged_test_edits(tmp_path, strategy, capsys):
+    import asyncio
+    import contextlib
+    import io
+    from unittest import mock
+
+    from local_coding_agent.cli import handle_subcommand
+    from local_coding_agent.cli._parser import build_parser
+    from local_coding_agent.mcp_server import build_server
+    from local_coding_agent.service import DelegationService
+
+    def setup(workspace: Path):
+        workspace.mkdir()
+        if strategy == "plan":
+            (workspace / "test_value.py").write_text("VALUE = 1\n", encoding="utf-8")
+            check = f'"{sys.executable}" -c "from test_value import VALUE; assert VALUE == 2"'
+            edit = _multi_edit_candidate(
+                [{"file": "test_value.py", "search": "VALUE = 1", "replace": "VALUE = 2"}]
+            )
+            plan = {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"steps": [{"goal": "edit test", "files": ["test_value.py"], "check": check}]}
+                    ),
+                }
+            }
+            payload = {
+                "id": "t",
+                "goal": "edit test",
+                "files": ["test_value.py"],
+                "checks": [check],
+                "allow_test_edits": True,
+            }
+            return payload, [plan, edit], ["test_value.py"]
+        (workspace / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+        tests = workspace / "tests"
+        tests.mkdir()
+        (tests / "check_test.py").write_text(
+            "from value import VALUE\n\n"
+            "def test_one():\n    assert VALUE == 2\n\n"
+            "def test_two():\n    assert VALUE == 2\n",
+            encoding="utf-8",
+        )
+        (tests / "extra_test.py").write_text("VALUE = 1\n", encoding="utf-8")
+        check = "python -m pytest -q tests/check_test.py"
+        failing = _multi_edit_candidate(
+            [{"file": "value.py", "search": "VALUE = 1", "replace": "VALUE = 0"}]
+        )
+        first_child = _multi_edit_candidate(
+            [
+                {"file": "value.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+                {"file": "tests/extra_test.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+            ]
+        )
+        second_child = _multi_edit_candidate(
+            [{"file": "tests/extra_test.py", "search": "VALUE = 2", "replace": "VALUE = 3"}]
+        )
+        payload = {
+            "id": "t",
+            "goal": "fix value",
+            "files": ["value.py", "tests/extra_test.py"],
+            "checks": [check],
+            "allow_test_edits": True,
+        }
+        return payload, [failing, failing, first_child, second_child], ["tests/extra_test.py"]
+
+    cli_ws = tmp_path / f"{strategy}-cli"
+    payload, responses, expected_files = setup(cli_ws)
+    with mock.patch("local_coding_agent.cli._handlers.build_client", return_value=ScriptedModel(responses)), \
+         mock.patch("local_coding_agent.cli._handlers.append_stats"), \
+         mock.patch("local_coding_agent.cli._handlers._persist_proposal"), \
+         contextlib.redirect_stdout(io.StringIO()) as buf:
+        code = handle_subcommand(
+            build_parser().parse_args(
+                [
+                    "delegate", "--task", json.dumps(payload), "--workspace", str(cli_ws),
+                    "--strategy", strategy, "--repair-rounds", "1", "--json",
+                ]
+            )
+        )
+    assert code == 0
+    cli_payload = json.loads(buf.getvalue())
+    assert cli_payload["status"] == "accepted", cli_payload.get("error")
+    assert cli_payload["test_edits"] is True
+    assert cli_payload["test_files"] == expected_files
+    assert (cli_ws / expected_files[0]).read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    mcp_ws = tmp_path / f"{strategy}-mcp"
+    payload, responses, expected_files = setup(mcp_ws)
+    service = DelegationService(
+        {"fixture": mcp_ws}, model_factory=lambda profile: ScriptedModel(responses)
+    )
+    server = build_server(service, enable_tasks=False)
+
+    async def run_mcp():
+        from mcp.client import Client
+
+        async with Client(server) as client:
+            return await client.call_tool(
+                "delegate_code",
+                {
+                    "request_id": f"mcp-{strategy}",
+                    "workspace_ref": "fixture",
+                    "model_profile": "qwen2.5-1.5b",
+                    "strategy": strategy,
+                    "repair_rounds": 1,
+                    "task": payload,
+                },
+            )
+
+    result = asyncio.run(run_mcp())
+    assert not result.is_error, result.structured_content
+    assert result.structured_content["status"] == "accepted"
+    assert result.structured_content["test_edits"] is True
+    assert result.structured_content["test_files"] == expected_files
+    preview = service.proposal_preview("mcp-stdio", "fixture", f"mcp-{strategy}")
+    assert preview["test_edits"] is True and preview["test_files"] == expected_files
+    assert (mcp_ws / expected_files[0]).read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_early_controller_failures_are_finalized_with_test_edit_fields(tmp_path):
@@ -409,16 +797,30 @@ def test_controller_rejects_opted_in_test_edit_without_independent_check(tmp_pat
     assert any("independent check" in issue for issue in result["validation"]["issues"])
 
 
+def _meaningful_check_script(tmp_path: Path, expected: str, *, marker: str = "verified.marker") -> str:
+    script = tmp_path / "verify_changed_test.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "text = Path('tests/test_a.py').read_text(encoding='utf-8')\n"
+        f"Path({marker!r}).write_text('ran', encoding='utf-8')\n"
+        f"sys.exit(0 if {expected!r} in text and 'assert 1 == 2' not in text else 1)\n",
+        encoding="utf-8",
+    )
+    return f'"{sys.executable}" verify_changed_test.py'
+
+
 def test_controller_allows_opted_in_test_edit_with_independent_check(tmp_path):
     tests = tmp_path / "tests"
     tests.mkdir()
     target = tests / "test_a.py"
     target.write_text("def test_a():\n    assert 1 == 2\n", encoding="utf-8")
+    check = _meaningful_check_script(tmp_path, "assert 1 == 1")
     task = TaskEnvelope(
         id="t",
         goal="edit test",
         files=("tests/test_a.py",),
-        checks=(INDEPENDENT_CHECK,),
+        checks=(check,),
         allow_test_edits=True,
     )
     model = ScriptedModel([_edit_candidate("tests/test_a.py", "assert 1 == 2", "assert 1 == 1")])
@@ -429,6 +831,7 @@ def test_controller_allows_opted_in_test_edit_with_independent_check(tmp_path):
     assert result["test_edits"] is True
     assert result["test_files"] == ["tests/test_a.py"]
     assert "assert 1 == 2" in target.read_text(encoding="utf-8")
+    assert not (tmp_path / "verified.marker").exists()  # verification ran in scratch only
 
 
 def test_mediated_apply_enforces_test_edit_policy(tmp_path):
@@ -446,8 +849,12 @@ def test_mediated_apply_enforces_test_edit_policy(tmp_path):
         "-    assert 1 == 2\n"
         "+    assert 1 == 1\n"
     )
+    marker = tmp_path / "check.marker"
+    marker_check = (
+        f'"{sys.executable}" -c "from pathlib import Path; Path(\'check.marker\').write_text(\'1\')"'
+    )
     default_task = TaskEnvelope(
-        id="t", goal="edit test", files=("tests/test_a.py",), checks=(PASS_CHECK,)
+        id="t", goal="edit test", files=("tests/test_a.py",), checks=(marker_check,)
     )
     rejected = mediated_apply(tmp_path, patch, default_task)
     assert rejected["status"] == "failed"
@@ -455,12 +862,27 @@ def test_mediated_apply_enforces_test_edit_policy(tmp_path):
     assert rejected["test_edits"] is True
     assert rejected["test_files"] == ["tests/test_a.py"]
     assert "assert 1 == 2" in target.read_text(encoding="utf-8")
+    assert not marker.exists()  # rejected before write/checks
 
+    targeted = TaskEnvelope(
+        id="t",
+        goal="edit test",
+        files=("tests/test_a.py",),
+        checks=(f'"{sys.executable}" -m pytest -q tests/test_a.py',),
+        allow_test_edits=True,
+    )
+    not_independent = mediated_apply(tmp_path, patch, targeted)
+    assert not_independent["status"] == "failed"
+    assert not_independent["error"]["kind"] == "test_edits_not_allowed"
+    assert "independent check" in not_independent["error"]["message"]
+    assert "assert 1 == 2" in target.read_text(encoding="utf-8")
+
+    check = _meaningful_check_script(tmp_path, "assert 1 == 1")
     opted_in = TaskEnvelope(
         id="t",
         goal="edit test",
         files=("tests/test_a.py",),
-        checks=(PASS_CHECK,),
+        checks=(check,),
         allow_test_edits=True,
     )
     applied = mediated_apply(tmp_path, patch, opted_in)
@@ -468,3 +890,89 @@ def test_mediated_apply_enforces_test_edit_policy(tmp_path):
     assert applied["test_edits"] is True
     assert applied["test_files"] == ["tests/test_a.py"]
     assert "assert 1 == 1" in target.read_text(encoding="utf-8")
+    assert (tmp_path / "verified.marker").exists()  # the independent check actually ran
+
+    # A wrong value passes policy but fails the external check and restores the original bytes.
+    target.write_text("def test_a():\n    assert 1 == 2\n", encoding="utf-8")
+    (tmp_path / "verified.marker").unlink()
+    wrong_check = _meaningful_check_script(tmp_path, "assert 9 == 9")
+    wrong_task = TaskEnvelope(
+        id="t",
+        goal="edit test wrong",
+        files=("tests/test_a.py",),
+        checks=(wrong_check,),
+        allow_test_edits=True,
+    )
+    rolled_back = mediated_apply(tmp_path, patch, wrong_task)
+    assert rolled_back["status"] == "rejected"
+    assert rolled_back["rolled_back"] is True and rolled_back["outcome"] == "rolled_back"
+    assert rolled_back["workspace_state"] == "original"
+    assert rolled_back["test_edits"] is True
+    assert target.read_text(encoding="utf-8") == "def test_a():\n    assert 1 == 2\n"
+    assert (tmp_path / "verified.marker").exists()  # failing check ran, then rollback restored file
+
+
+def test_scratch_and_direct_apply_share_explicit_check_target_policy(tmp_path):
+    from local_coding_agent.controller._scratch import verify_in_scratch
+
+    runner = tmp_path / "value.py"
+    runner.write_text(
+        "from pathlib import Path\n"
+        "Path('run.marker').write_text('ran', encoding='utf-8')\n"
+        "VALUE = 1\n",
+        encoding="utf-8",
+    )
+    _git_repo(tmp_path)
+    patch = (
+        "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " from pathlib import Path\n"
+        " Path('run.marker').write_text('ran', encoding='utf-8')\n"
+        "-VALUE = 1\n"
+        "+VALUE = 2\n"
+    )
+    blocked_task = TaskEnvelope(
+        id="target",
+        goal="edit value",
+        files=("value.py",),
+        checks=(f'"{sys.executable}" value.py',),
+    )
+    verdict = verify_in_scratch(tmp_path, patch, blocked_task)
+    assert verdict.state == "apply_failed"
+    direct = mediated_apply(tmp_path, patch, blocked_task)
+    assert direct["status"] == "failed" and direct["error"]["kind"] == "check_target_not_allowed"
+    assert "VALUE = 1" in runner.read_text(encoding="utf-8")
+    assert not (tmp_path / "run.marker").exists()  # neither path ran the targeted check
+
+    verifier = tmp_path / "verify_value.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "Path('verify.marker').write_text('ran', encoding='utf-8')\n"
+        "text = Path('value.py').read_text(encoding='utf-8')\n"
+        "sys.exit(0 if 'VALUE = 2' in text else 1)\n",
+        encoding="utf-8",
+    )
+    allowed_task = TaskEnvelope(
+        id="allowed",
+        goal="edit value",
+        files=("value.py",),
+        checks=(f'"{sys.executable}" verify_value.py',),
+    )
+    original_bytes = runner.read_bytes()
+    allowed_verdict = verify_in_scratch(tmp_path, patch, allowed_task)
+    assert allowed_verdict.state == "passed" and allowed_verdict.passed is True
+    assert not (tmp_path / "verify.marker").exists()  # scratch run stays isolated
+    applied = mediated_apply(tmp_path, patch, allowed_task)
+    assert applied["status"] == "accepted" and applied["applied"] is True
+    assert "VALUE = 2" in runner.read_text(encoding="utf-8")
+    assert (tmp_path / "verify.marker").exists()
+
+    runner.write_bytes(original_bytes)
+    (tmp_path / "verify.marker").unlink()
+    wrong_patch = patch.replace("+VALUE = 2", "+VALUE = 9")
+    rolled_back = mediated_apply(tmp_path, wrong_patch, allowed_task)
+    assert rolled_back["status"] == "rejected" and rolled_back["rolled_back"] is True
+    assert rolled_back["workspace_state"] == "original" and rolled_back["outcome"] == "rolled_back"
+    assert runner.read_bytes() == original_bytes
+    assert (tmp_path / "verify.marker").exists()

@@ -1,32 +1,28 @@
 {
   "name": "search_helper_outside_allowlist",
-  "description": "Two searches for a helper outside the task allowlist return tool policy prescriptions, then the model concludes.",
-  "source": "cleaned from C106 five-card EDR_227 try2 helper search outside allowlist",
+  "description": "Two searches outside the task allowlist return tool policy prescriptions without exposing the forbidden file content; the model then concludes.",
+  "source": "synthetic fixture",
   "tags": ["helper_outside_allowlist", "tool_policy_error"],
   "task": {
     "id": "replay-helper-outside-allowlist",
-    "goal": "Implement the card in src/card.cs.",
-    "files": ["src/card.cs"],
+    "goal": "Implement the helper in src/app.py.",
+    "files": ["src/app.py"],
     "checks": []
   },
   "controller": {"max_turns": 5, "max_retries": 1, "max_repair_rounds": 0},
   "workspace": {
-    "src/card.cs": [
-      "public static class Card",
-      "{",
-      "    public static void Register()",
-      "    {",
-      "        cards[\"DEMO_001\"] = new CardDef();",
-      "    }",
-      "}"
-    ]
+    "src/app.py": [
+      "def run():",
+      "    return 1"
+    ],
+    "src/private_helper.py": "HELPER_MARKER = \"hidden-helper-body\"\n"
   },
   "responses": [
     {
       "message": {
         "role": "assistant",
         "tool_calls": [
-          {"function": {"name": "search_text", "arguments": {"query": "HelperTask", "paths": ["src"]}}}
+          {"function": {"name": "search_text", "arguments": {"query": "helper", "paths": ["src"]}}}
         ]
       }
     },
@@ -34,7 +30,7 @@
       "message": {
         "role": "assistant",
         "tool_calls": [
-          {"function": {"name": "search_text", "arguments": {"query": "HelperTask", "paths": ["src/Helpers.cs"]}}}
+          {"function": {"name": "search_text", "arguments": {"query": "helper", "paths": ["src/private_helper.py"]}}}
         ]
       }
     },
@@ -48,8 +44,17 @@
   "expected": {
     "status": "accepted",
     "model_calls": 3,
+    "patch_equals": "",
+    "changed_files": [],
+    "validation_valid": true,
     "audit_events_include": ["tool_policy_error"],
-    "audit_counts": {"tool_policy_error": 2},
-    "messages_include": ["allowlist"]
+    "audit_counts": {"tool_policy_error": 2, "tool_call": 2},
+    "scratch_runs": 0,
+    "executor_calls": {"search_text": 2},
+    "forbidden_in_history": ["HELPER_MARKER", "hidden-helper-body"],
+    "turn_messages": [
+      {"turn": 2, "role": "tool", "tool_name": "search_text", "contains": ["ERR_FILE_FORBIDDEN", "path is outside task allowlist: src"]},
+      {"turn": 3, "role": "tool", "tool_name": "search_text", "contains": ["ERR_FILE_FORBIDDEN", "src/private_helper.py"]}
+    ]
   }
 }

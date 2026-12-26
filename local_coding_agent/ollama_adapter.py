@@ -232,6 +232,24 @@ def classify_missing_alias(profile: Any, served_models: Any) -> dict[str, Any]:
     )
 
 
+def _valid_native_tool_call(call: Any) -> bool:
+    if not isinstance(call, dict):
+        return False
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return False
+    name = function.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    arguments = function.get("arguments", {})
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (TypeError, ValueError):
+            return False
+    return isinstance(arguments, dict)
+
+
 def classify_model_response(response: Any) -> dict[str, Any]:
     """Diagnose whether a tool-enabled reply used a native tool call or plain text."""
     message = response.get("message") if isinstance(response, dict) else None
@@ -239,6 +257,12 @@ def classify_model_response(response: Any) -> dict[str, Any]:
         return diagnostic_result("protocol_error", message="model response has no message object", stage="tool_call")
     tool_calls = message.get("tool_calls")
     if isinstance(tool_calls, list) and tool_calls:
+        if not all(_valid_native_tool_call(call) for call in tool_calls):
+            return diagnostic_result(
+                "protocol_error",
+                message="model returned a native tool call with malformed function arguments",
+                stage="tool_call",
+            )
         return diagnostic_result(
             "native_tool_call",
             message=f"model returned {len(tool_calls)} native tool call(s)",
@@ -262,7 +286,11 @@ def backend_error_payload(
     endpoint: str | None = None,
 ) -> dict[str, Any]:
     diagnosis = classify_diagnostic_error(error, profile=profile, endpoint=endpoint)
-    error_payload: dict[str, Any] = {"kind": diagnosis["kind"], "message": diagnosis["message"]}
+    error_payload: dict[str, Any] = {
+        "kind": diagnosis["kind"],
+        "message": diagnosis["message"],
+        "stage": diagnosis.get("stage"),
+    }
     if diagnosis.get("hint"):
         error_payload["hint"] = diagnosis["hint"]
     return {"status": "failed", "error": error_payload}

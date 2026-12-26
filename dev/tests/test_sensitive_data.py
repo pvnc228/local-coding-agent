@@ -349,10 +349,23 @@ def test_redact_data_depth_limit_prevents_recursion_error():
 
 
 def test_redact_json_text_handles_extreme_nesting_without_crashing():
-    deep = "[" * 10000 + "]" * 10000
+    secret = "deep-secret-value-123"
+    depth = 200
+    deep = "[" * depth + json.dumps(f"API_KEY={secret}") + "]" * depth
     masked, count = redact_json_text(deep)
     assert isinstance(masked, str)
     assert count >= 1
+    assert masked != deep
+    assert secret not in masked
+    assert "API_KEY=deep-secret-value-123" not in masked
+    assert "[REDACTED]" in masked
+    # A non-zero count must never be allowed to mean "return the original string unchanged".
+    assert masked.count("[REDACTED]") == 1
+    # Also cover the RecursionError fallback path on much deeper JSON.
+    deeper = "[" * 10000 + json.dumps(f"API_KEY={secret}") + "]" * 10000
+    fallback, fallback_count = redact_json_text(deeper)
+    assert fallback == "[REDACTED]" and fallback_count == 1
+    assert secret not in fallback
 
 
 def test_outbound_redaction_cache_survives_compaction(tmp_path):
@@ -434,9 +447,15 @@ def test_controller_preserves_host_goal_and_propose_patch_result(tmp_path):
         if message.get("role") == "tool" and message.get("tool_name") == "propose_patch"
     )
     payload = json.loads(tool_message["content"])
+    # Data shown back to the model keeps the raw proposed patch/edits for handoff.
     assert "PASSWORD=hunter2" in payload["patch"]
     assert payload["edits"][0]["replace"] == "PASSWORD=hunter2"
-    assert result["status"] in {"accepted", "rejected"}
+    # The valid proposal's concrete outcome is deterministic: accepted, proposal-only.
+    assert result["status"] == "accepted", result.get("validation")
+    assert "PASSWORD=hunter2" in result["patch"]
+    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert "goal-secret-value" not in json.dumps(result, ensure_ascii=False)
+    assert "context-secret-value" not in json.dumps(result, ensure_ascii=False)
 
 
 def test_escalation_keeps_last_patch_raw_for_handoff(tmp_path):

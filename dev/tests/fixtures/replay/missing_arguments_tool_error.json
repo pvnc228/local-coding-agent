@@ -1,7 +1,7 @@
 {
   "name": "missing_arguments_tool_error",
-  "description": "Missing required tool arguments return structured policy errors; the model continues to a valid final answer.",
-  "source": "canonical S33 missing tool arguments",
+  "description": "Missing required tool arguments return two structured policy errors on separate turns; the model continues to a valid final answer.",
+  "source": "synthetic fixture",
   "tags": ["missing_arguments", "tool_policy_error"],
   "task": {
     "id": "replay-missing-args",
@@ -34,8 +34,16 @@
   "expected": {
     "status": "accepted",
     "model_calls": 3,
+    "patch_equals": "",
+    "changed_files": [],
+    "validation_valid": true,
     "audit_events_include": ["tool_policy_error"],
-    "audit_counts": {"tool_policy_error": 2},
-    "messages_include": ["path must be a non-empty string", "ERR_MISSING_CHANGES"]
+    "audit_counts": {"tool_policy_error": 2, "tool_call": 2},
+    "scratch_runs": 0,
+    "executor_calls": {"read_file": 1, "propose_patch": 1},
+    "turn_messages": [
+      {"turn": 2, "role": "tool", "tool_name": "read_file", "contains": ["path must be a non-empty string"]},
+      {"turn": 3, "role": "tool", "tool_name": "propose_patch", "contains": ["ERR_MISSING_CHANGES", "patch or edits must be provided"]}
+    ]
   }
 }
