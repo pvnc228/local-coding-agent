@@ -54,6 +54,7 @@ _TASK_STORAGE_PRESERVE_KEYS = frozenset(
 _SESSION_STORAGE_PRESERVE_KEYS = frozenset(
     {"patch", "checks", "files", "test_files", "test_files_policy"}
 )
+_UNSET = object()
 
 
 def _make_cancel_event() -> threading.Event:
@@ -253,20 +254,86 @@ class DesktopServer:
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         return next((t for t in self.load_tasks() if t.get("id") == task_id), None)
 
-    def update_task(self, task_id: str, **fields: Any) -> dict[str, Any] | None:
-        """Patch a stored record; callers hold ``task_queue_lock``."""
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        expected_version: Any = _UNSET,
+        allowed_statuses: frozenset[str] | None = None,
+        add_redacted_secrets: int = 0,
+        _detailed: bool = False,
+        **fields: Any,
+    ) -> Any:
+        """Patch a stored record; optional id/version/status guards are atomic.
+
+        With guards the id, version and allowed status are checked and the
+        record replaced under one inter-process lock. ``update_task_if`` returns
+        the guard outcome; plain callers keep the record-or-None shape.
+        """
         with task_queue_lock(self.tasks_file):
             tasks = self.load_tasks()
-            updated: dict[str, Any] | None = None
             for index, record in enumerate(tasks):
-                if record.get("id") == task_id:
-                    record.update(fields)
-                    tasks[index] = record
-                    updated = record
-                    break
-            if updated is not None:
+                if record.get("id") != task_id:
+                    continue
+                if expected_version is not _UNSET and record.get("version") != expected_version:
+                    return ("version_mismatch", record) if _detailed else None
+                if allowed_statuses is not None and record.get("status") not in allowed_statuses:
+                    return ("state_mismatch", record) if _detailed else None
+                if add_redacted_secrets > 0:
+                    prior = record.get("redacted_secrets", 0)
+                    base = int(prior) if isinstance(prior, int) and prior > 0 else 0
+                    fields["redacted_secrets"] = base + add_redacted_secrets
+                record.update(fields)
+                tasks[index] = record
                 self._write_tasks(tasks)
-                return _redact_storage_record(updated, _TASK_STORAGE_PRESERVE_KEYS)
+                updated = _redact_storage_record(record, _TASK_STORAGE_PRESERVE_KEYS)
+                return ("updated", updated) if _detailed else updated
+            return ("missing", None) if _detailed else None
+
+    def update_task_if(
+        self,
+        task_id: str,
+        *,
+        expected_version: Any,
+        allowed_statuses: frozenset[str],
+        add_redacted_secrets: int = 0,
+        **fields: Any,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Patch a record only if its id, version and status still match.
+
+        The check and atomic write share one inter-process lock so a concurrent
+        replacement card cannot slip in between them. Returns
+        ``("updated"|"missing"|"version_mismatch"|"state_mismatch", record)``.
+        """
+        return self.update_task(
+            task_id,
+            expected_version=expected_version,
+            allowed_statuses=allowed_statuses,
+            add_redacted_secrets=add_redacted_secrets,
+            _detailed=True,
+            **fields,
+        )
+
+    def claim_queued_task(self, task_id: str, expected_version: Any) -> str | None:
+        """Move a still-matching queued record to running under one lock.
+
+        Returns the version binding this run, or None when the record was
+        cancelled or replaced before the worker entered the controller.
+        """
+        with task_queue_lock(self.tasks_file):
+            tasks = self.load_tasks()
+            for index, record in enumerate(tasks):
+                if record.get("id") != task_id:
+                    continue
+                if record.get("status") != "queued" or record.get("version") != expected_version:
+                    return None
+                version = record.get("version")
+                if not isinstance(version, str) or not version.strip():
+                    version = secrets.token_hex(16)
+                record.update(status="running", started_at=time.time(), version=version)
+                tasks[index] = record
+                self._write_tasks(tasks)
+                return version
             return None
 
     def _recover_interrupted_tasks(self) -> None:
@@ -317,8 +384,10 @@ class DesktopServer:
                 try:
                     with self.task_queue_lock:
                         now = time.time()
-                        self.update_task(
+                        self.update_task_if(
                             record["id"],
+                            expected_version=record.get("version"),
+                            allowed_statuses=frozenset({"queued", "running"}),
                             status="failed",
                             finished_at=now,
                             slot_released_at=now,
@@ -333,18 +402,13 @@ class DesktopServer:
         cancel_event = _make_cancel_event()
         completion_event = threading.Event()
         snapshot: dict[str, str | None] | None = None
-        with self.task_queue_lock:
-            current = self.get_task(task_id)
-            if current is None or current.get("status") != "queued":
-                return  # cancelled between pick-up and execution
-            self._task_events[task_id] = cancel_event
-            proposal_version = current.get("version")
-            if not isinstance(proposal_version, str) or not proposal_version.strip():
-                proposal_version = secrets.token_hex(16)
-            self.update_task(
-                task_id, status="running", started_at=time.time(), version=proposal_version
-            )
+        proposal_version: str | None = None
         try:
+            with self.task_queue_lock:
+                proposal_version = self.claim_queued_task(task_id, record.get("version"))
+                if proposal_version is None:
+                    return  # cancelled or replaced between pick-up and execution
+                self._task_events[task_id] = cancel_event
             files = [str(f) for f in (record.get("files") or [])]
             if not files:
                 files = detect_relevant_files(self.workspace, record["goal"])
@@ -354,8 +418,10 @@ class DesktopServer:
             if not files:
                 with self.task_queue_lock:
                     now = time.time()
-                    self.update_task(
+                    self.update_task_if(
                         task_id,
+                        expected_version=proposal_version,
+                        allowed_statuses=frozenset({"running"}),
                         status="failed",
                         finished_at=now,
                         slot_released_at=now,
@@ -441,25 +507,40 @@ class DesktopServer:
                     ] if isinstance(result_test_files, list) else [],
                     "snapshot": snapshot,
                 }
-                if isinstance(result_redacted, int) and result_redacted > 0:
-                    prior = record.get("redacted_secrets", 0)
-                    base = int(prior) if isinstance(prior, int) and prior > 0 else 0
-                    task_fields["redacted_secrets"] = base + result_redacted
-                self.update_task(task_id, **task_fields)
+                redacted_increment = (
+                    int(result_redacted)
+                    if isinstance(result_redacted, int) and result_redacted > 0
+                    else 0
+                )
+                self.update_task_if(
+                    task_id,
+                    expected_version=proposal_version,
+                    allowed_statuses=frozenset({"running"}),
+                    add_redacted_secrets=redacted_increment,
+                    **task_fields,
+                )
         except Exception as error:
             try:
                 with self.task_queue_lock:
-                    status = "cancelled" if cancel_event.is_set() else "failed"
-                    now = time.time()
-                    self.update_task(
-                        task_id, status=status, finished_at=now, slot_released_at=now, error=str(error)
-                    )
+                    if proposal_version is not None:
+                        status = "cancelled" if cancel_event.is_set() else "failed"
+                        now = time.time()
+                        self.update_task_if(
+                            task_id,
+                            expected_version=proposal_version,
+                            allowed_statuses=frozenset({"running"}),
+                            status=status,
+                            finished_at=now,
+                            slot_released_at=now,
+                            error=str(error),
+                        )
             except Exception:
                 pass
         finally:
             completion_event.set()
             with self.task_queue_lock:
-                self._task_events.pop(task_id, None)
+                if self._task_events.get(task_id) is cancel_event:
+                    self._task_events.pop(task_id, None)
 
     def start(self) -> None:
         if self._thread is not None:

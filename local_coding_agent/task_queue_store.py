@@ -130,6 +130,12 @@ def read_task_records_unlocked(path: str | Path) -> list[dict[str, Any]]:
         ) from error
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise TaskQueueReadError("Task queue must be a JSON array of objects")
+    for item in data:
+        record_id = item.get("id")
+        if not isinstance(record_id, str) or not record_id.strip():
+            raise TaskQueueReadError(
+                "Task queue contains a record without a usable non-empty string id"
+            )
     return data
 
 

@@ -2678,32 +2678,43 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if task_id:
                 updated = None
                 try:
-                    with self.server_inst.task_queue_lock:
-                        target = self.server_inst.get_task(task_id)
-                        if target is None:
-                            payload["task_update_error"] = f"Unknown task id: {task_id}"
-                        elif target.get("status") in ("queued", "running"):
+                    task_fields: dict[str, Any] = {
+                        "outcome": outcome,
+                        "workspace_state": workspace_state,
+                        "last_apply_at": time.time(),
+                        "test_edits": payload["test_edits"],
+                        "test_files": payload["test_files"],
+                    }
+                    kind, current = self.server_inst.update_task_if(
+                        task_id,
+                        expected_version=version,
+                        allowed_statuses=frozenset({"accepted"}),
+                        add_redacted_secrets=(
+                            int(payload["redacted_secrets"])
+                            if payload.get("redacted_secrets")
+                            else 0
+                        ),
+                        **task_fields,
+                    )
+                    if kind == "updated":
+                        updated = current
+                    elif kind == "missing":
+                        payload["task_update_error"] = f"Unknown task id: {task_id}"
+                    elif kind == "version_mismatch":
+                        # A new card replaced the confirmed version while apply ran.
+                        payload["task_update_error"] = (
+                            f"Task {task_id} changed while apply was running; outcome not recorded"
+                        )
+                    else:
+                        current_status = (current or {}).get("status")
+                        if current_status in ("queued", "running"):
                             payload["task_update_error"] = (
-                                f"Task {task_id} is still {target.get('status')}; outcome not recorded"
-                            )
-                        elif target.get("version") != version:
-                            # A new card replaced the confirmed version while apply ran.
-                            payload["task_update_error"] = (
-                                f"Task {task_id} changed while apply was running; outcome not recorded"
+                                f"Task {task_id} is still {current_status}; outcome not recorded"
                             )
                         else:
-                            task_fields: dict[str, Any] = {
-                                "outcome": outcome,
-                                "workspace_state": workspace_state,
-                                "last_apply_at": time.time(),
-                                "test_edits": payload["test_edits"],
-                                "test_files": payload["test_files"],
-                            }
-                            if payload.get("redacted_secrets"):
-                                prior = target.get("redacted_secrets", 0)
-                                base = int(prior) if isinstance(prior, int) and prior > 0 else 0
-                                task_fields["redacted_secrets"] = base + int(payload["redacted_secrets"])
-                            updated = self.server_inst.update_task(task_id, **task_fields)
+                            payload["task_update_error"] = (
+                                f"Task {task_id} is {current_status}; outcome not recorded"
+                            )
                 except Exception as error:
                     payload["task_update_error"] = str(error)
                 if applied:
@@ -2783,26 +2794,29 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             def mark_task(outcome_value: str, state_value: str) -> str | None:
                 if not task_id:
                     return None
+                if not isinstance(task_version, str) or not task_version.strip():
+                    return (
+                        f"Task {task_id} was replaced after apply; rollback outcome not recorded"
+                    )
                 try:
-                    with self.server_inst.task_queue_lock:
-                        current = self.server_inst.get_task(task_id)
-                        if (
-                            current is None
-                            or not isinstance(task_version, str)
-                            or current.get("version") != task_version
-                        ):
-                            return (
-                                f"Task {task_id} was replaced after apply; rollback outcome not recorded"
-                            )
-                        self.server_inst.update_task(
-                            task_id,
-                            outcome=outcome_value,
-                            workspace_state=state_value,
-                            last_rollback_at=time.time(),
-                        )
+                    kind, current = self.server_inst.update_task_if(
+                        task_id,
+                        expected_version=task_version,
+                        allowed_statuses=frozenset({"accepted"}),
+                        outcome=outcome_value,
+                        workspace_state=state_value,
+                        last_rollback_at=time.time(),
+                    )
                 except Exception as error:
                     return str(error)
-                return None
+                if kind == "updated":
+                    return None
+                if kind in ("missing", "version_mismatch"):
+                    return (
+                        f"Task {task_id} was replaced after apply; rollback outcome not recorded"
+                    )
+                current_status = (current or {}).get("status")
+                return f"Task {task_id} is {current_status}; rollback outcome not recorded"
             # Scoped rollback via reverse-apply of the stored patch: handles both
             # modified (tracked) and newly-created (untracked) files uniformly,
             # unlike `git restore` which cannot remove untracked files. Restores

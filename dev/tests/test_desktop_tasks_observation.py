@@ -34,6 +34,14 @@ DIFF_B = (
     "-x = 2\n"
     "+x = 3\n"
 )
+VALUE_PATCH = (
+    "diff --git a/value.py b/value.py\n"
+    "--- a/value.py\n"
+    "+++ b/value.py\n"
+    "@@ -1 +1 @@\n"
+    "-VALUE = 1\n"
+    "+VALUE = 2\n"
+)
 
 
 def _headers(server: DesktopServer) -> dict[str, str]:
@@ -80,6 +88,39 @@ def _git_repo(tmp_path: Path) -> None:
         cwd=tmp_path,
         check=False,
     )
+
+
+def _mirror_via_service_process(workspace: Path, request_id: str, patch: str) -> None:
+    import tempfile
+
+    from dev.tests.test_task_queue_concurrency import _worker_env, _write_worker
+
+    with tempfile.TemporaryDirectory() as temp:
+        tools = Path(temp)
+        script = _write_worker(tools)
+        runner_cwd = tools / "cwd"
+        runner_cwd.mkdir()
+        signals = tools / "signals"
+        signals.mkdir()
+        done = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                str(workspace),
+                "service_delegate",
+                json.dumps({"request_id": request_id, "patch": patch}),
+                str(signals / "started"),
+                str(signals / "waiting"),
+                str(signals / "release"),
+            ],
+            cwd=str(runner_cwd),
+            env=_worker_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=25,
+        )
+        assert done.returncode == 0, f"mirror worker failed: {done.stdout}\n{done.stderr}"
 
 
 def test_task_queue_reports_stage_backend_slot_and_cancel_scope(tmp_path):
@@ -392,7 +433,17 @@ def test_task_store_read_parse_and_shape_failures_are_explicit_and_preserve_byte
         stored = json.loads(server.tasks_file.read_text(encoding="utf-8"))
         assert [t["id"] for t in stored] == [added["task"]["id"], "existing"]
 
-        for broken in (b"[{", b'{"not": "list"}', b"[1, 2]", b'[{"id": "x"}, 3]', b"\xff\xfe"):
+        for broken in (
+            b"[{",
+            b'{"not": "list"}',
+            b"[1, 2]",
+            b'[{"id": "x"}, 3]',
+            b'[{"status": "queued", "goal": "missing id", "files": ["a.py"]}]',
+            b'[{"id": "", "status": "queued"}]',
+            b'[{"id": "   ", "status": "queued"}]',
+            b'[{"id": 7, "status": "queued"}]',
+            b"\xff\xfe",
+        ):
             server.tasks_file.write_bytes(broken)
             listed = _get_json(server, "/api/tasks")
             assert listed.get("status") == "failed", broken
@@ -469,7 +520,81 @@ def test_task_worker_survives_read_failure_and_resumes_after_recovery(tmp_path, 
         assert ids[0] == submitted["task"]["id"] and "existing" in ids
 
 
-@pytest.mark.parametrize("raw", [b"[{", b'{"not": "list"}', b"[1, 2]", b'[{"id": "x"}, 3]'])
+def test_malformed_queue_record_id_is_reported_without_overwrite_and_recovers(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    tasks_file = tmp_path / ".local_agent_tasks.json"
+    legacy_base = {
+        "goal": "legacy card",
+        "files": ["a.py"],
+        "checks": [PASS_CHECK],
+        "profile": "qwen2.5-coder",
+        "created_at": 1.0,
+        "summary": "",
+        "patch": "",
+        "checks_results": [],
+        "error": "",
+    }
+    legacy_accepted = {
+        **legacy_base,
+        "id": "legacy-accepted",
+        "status": "accepted",
+        "started_at": 1.0,
+        "finished_at": 2.0,
+    }
+    legacy_queued = {
+        **legacy_base,
+        "id": "legacy-queued",
+        "goal": "run legacy queued",
+        "status": "queued",
+        "started_at": None,
+        "finished_at": None,
+    }
+    malformed = {"status": "queued", "goal": "missing id", "files": ["a.py"]}
+    raw = json.dumps([malformed, legacy_queued, legacy_accepted]).encode("utf-8")
+    tasks_file.write_bytes(raw)
+    runs: list[str] = []
+
+    class _AcceptedController:
+        def run(self, task):
+            runs.append(task.id)
+            return {"status": "accepted", "summary": "done", "patch": "", "checks": []}
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        listed = _get_json(server, "/api/tasks")
+        assert listed.get("status") == "failed"
+        assert "id" in listed["error"].lower()
+        submitted = _post_json(
+            server,
+            "/api/tasks",
+            {"goal": "cannot enqueue", "files": ["a.py"], "checks": [PASS_CHECK]},
+        )
+        assert submitted["status"] == "failed" and "persist" in submitted["error"].lower()
+        time.sleep(0.45)
+        assert runs == []
+        assert server._task_thread is not None and server._task_thread.is_alive()
+        assert tasks_file.read_bytes() == raw
+
+        tasks_file.write_text(json.dumps([legacy_queued, legacy_accepted]), encoding="utf-8")
+        done = _wait_for_task(server, "legacy-queued", {"accepted"}, timeout=8)
+        assert done["status"] == "accepted" and runs == ["legacy-queued"]
+        listed = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}
+        assert listed["legacy-queued"]["status"] == "accepted"
+        assert listed["legacy-accepted"]["status"] == "accepted"
+        assert "version" not in listed["legacy-accepted"]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"[{",
+        b'{"not": "list"}',
+        b"[1, 2]",
+        b'[{"id": "x"}, 3]',
+        b'[{"status": "queued", "goal": "missing id", "files": ["value.py"]}]',
+        b'[{"id": "", "status": "queued"}]',
+    ],
+)
 def test_service_mirror_does_not_replace_unreadable_task_queue(tmp_path, raw):
     from local_coding_agent.service import DelegationRequest, DelegationService
     from local_coding_agent.task import TaskEnvelope
@@ -1003,6 +1128,176 @@ def test_apply_replacement_during_apply_does_not_mark_new_card_and_keeps_rollbac
         assert after_rollback["version"] == "replacement-version"
         assert not after_rollback.get("outcome")
         assert after_rollback.get("workspace_state") != "original"
+
+
+@pytest.mark.parametrize("stage", ["apply", "rollback"])
+def test_apply_and_rollback_result_do_not_mark_replacement_card_across_processes(
+    tmp_path, monkeypatch, stage
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import local_coding_agent.desktop.server._handlers as handler_module
+    from local_coding_agent.controller._post_apply import files_snapshot
+
+    _git_repo(tmp_path)
+    (tmp_path / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    task_id = "task-race"
+    old_version = "old-version"
+    with DesktopServer(workspace=tmp_path) as server:
+        server._task_stop.set()
+        if server._task_thread is not None:
+            server._task_thread.join(timeout=2.0)
+            server._task_thread = None
+        server.save_task({
+            "id": task_id,
+            "goal": "first",
+            "files": ["a.py"],
+            "checks": [PASS_CHECK],
+            "profile": "qwen2.5-coder",
+            "status": "accepted",
+            "created_at": time.time(),
+            "started_at": time.time(),
+            "finished_at": time.time(),
+            "summary": "first",
+            "patch": DIFF,
+            "checks_results": [],
+            "error": "",
+            "version": old_version,
+            "snapshot": files_snapshot(tmp_path, ["a.py"]),
+        })
+        body = {
+            "task_id": task_id,
+            "version": old_version,
+            "files": ["a.py"],
+            "checks": [PASS_CHECK],
+            "patch": DIFF,
+        }
+        if stage == "rollback":
+            applied = _post_json(server, "/api/apply", body)
+            assert applied["status"] == "applied", applied
+        entered, release = threading.Event(), threading.Event()
+        real_time = handler_module.time
+
+        class _PausedTime:
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+
+            def time(self):
+                entered.set()
+                if not release.wait(25):
+                    raise TimeoutError("time barrier did not release")
+                return real_time.time()
+
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(handler_module, "time", _PausedTime())
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    _post_json, server, "/api/" + stage, body if stage == "apply" else {}
+                )
+                assert entered.wait(10)
+                try:
+                    _mirror_via_service_process(tmp_path, task_id, VALUE_PATCH)
+                    replacement = server.get_task(task_id)
+                    assert replacement is not None
+                    assert replacement["version"] != old_version
+                    assert replacement["files"] == ["value.py"]
+                    assert not replacement.get("outcome")
+                finally:
+                    release.set()
+                result = future.result(timeout=15)
+        after = server.get_task(task_id)
+        assert result.get("task_update_error"), result
+        assert after["version"] == replacement["version"]
+        assert after["files"] == ["value.py"]
+        assert after["goal"] == "update"
+        assert after["patch"] == VALUE_PATCH
+        assert after.get("outcome") is None
+        assert after.get("workspace_state") is None
+        assert after.get("last_apply_at") is None
+        assert after.get("last_rollback_at") is None
+        if stage == "apply":
+            assert result["status"] == "applied" and result["outcome"] == "applied"
+            assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+            assert (tmp_path / "value.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+            rolled = _post_json(server, "/api/rollback", {})
+            assert rolled["status"] == "rolled_back" and rolled["outcome"] == "rolled_back"
+            assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+            assert server.get_task(task_id)["version"] == replacement["version"]
+            assert server.get_task(task_id).get("outcome") is None
+        else:
+            assert result["status"] == "rolled_back" and result["outcome"] == "rolled_back"
+            assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+@pytest.mark.parametrize("branch", ["result", "error"])
+def test_stale_worker_completion_does_not_overwrite_replacement_card(tmp_path, branch):
+    from local_coding_agent.controller import Controller
+
+    _git_repo(tmp_path)
+    (tmp_path / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    entered, release = threading.Event(), threading.Event()
+
+    class _BlockingModel:
+        def chat(self, messages, *, tools=None, response_format=None):
+            entered.set()
+            if not release.wait(25):
+                raise TimeoutError("release barrier did not open")
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "status": "candidate",
+                        "summary": "desktop",
+                        "patch": DIFF,
+                        "checks": [],
+                        "risks": [],
+                    }),
+                }
+            }
+
+    class _RaisingController:
+        def run(self, task):
+            entered.set()
+            if not release.wait(25):
+                raise TimeoutError("release barrier did not open")
+            raise RuntimeError("old worker failed")
+
+    with DesktopServer(workspace=tmp_path) as server:
+        if branch == "error":
+            server.controller_factory = lambda *a, **k: _RaisingController()
+        else:
+            server.controller_factory = lambda profile, ws, cancel_event=None: Controller(
+                _BlockingModel(), ws, cancel_event=cancel_event
+            )
+        first = _post_json(
+            server, "/api/tasks", {"goal": "first", "files": ["a.py"], "checks": [PASS_CHECK]}
+        )["task"]
+        task_id = first["id"]
+        old_version = first["version"]
+        assert entered.wait(8), "worker did not enter model/controller"
+        _mirror_via_service_process(tmp_path, task_id, VALUE_PATCH)
+        replacement = server.get_task(task_id)
+        assert replacement is not None
+        assert replacement["version"] != old_version
+        assert replacement["files"] == ["value.py"]
+        assert replacement["goal"] == "update"
+        assert replacement["status"] == "accepted" and not replacement.get("outcome")
+        release.set()
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and task_id in server._task_events:
+            time.sleep(0.03)
+        assert task_id not in server._task_events
+        final = server.get_task(task_id)
+        assert final["version"] == replacement["version"]
+        assert final["files"] == ["value.py"]
+        assert final["goal"] == "update"
+        assert final["checks"] == []
+        assert final["patch"] == VALUE_PATCH
+        assert final["status"] == "accepted"
+        assert not final.get("outcome")
+        assert final.get("error") in ("", None)
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert (tmp_path / "value.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_task_retry_reuses_checks_and_preserves_previous_diagnosis(tmp_path):

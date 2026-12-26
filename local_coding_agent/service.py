@@ -277,6 +277,9 @@ class DelegationService:
         # ponytail: best-effort; never raises. The whole read-modify-write runs
         # under the shared inter-process queue lock; an unreadable queue is left
         # untouched instead of being replaced with an empty list.
+        A repeated request id replaces the existing card as a new version;
+        version-bound Desktop workers/apply/rollback from the old card then
+        refuse to mutate it.
         """
         workspace = self._workspaces.get(request.workspace_ref)
         if workspace is None:
