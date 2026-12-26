@@ -47,8 +47,8 @@ def _mutation_headers(server: DesktopServer) -> dict[str, str]:
     }
 
 
-def test_desktop_server_html_endpoint():
-    with DesktopServer() as server:
+def test_desktop_server_html_endpoint(tmp_path):
+    with DesktopServer(workspace=tmp_path) as server:
         req = urllib.request.Request(f"{server.url}/app")
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             assert resp.status == 200
@@ -63,8 +63,8 @@ def test_desktop_server_html_endpoint():
             assert "Delegated Tasks" in content
 
 
-def test_desktop_server_status_api():
-    with DesktopServer() as server:
+def test_desktop_server_status_api(tmp_path):
+    with DesktopServer(workspace=tmp_path) as server:
         req = urllib.request.Request(f"{server.url}/api/status")
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             assert resp.status == 200
@@ -75,8 +75,8 @@ def test_desktop_server_status_api():
             assert "vram" in data
 
 
-def test_desktop_server_models_api():
-    with DesktopServer() as server:
+def test_desktop_server_models_api(tmp_path):
+    with DesktopServer(workspace=tmp_path) as server:
         req = urllib.request.Request(f"{server.url}/api/models")
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             assert resp.status == 200
@@ -88,8 +88,8 @@ def test_desktop_server_models_api():
             assert "llama_server" in data["backends"]
 
 
-def test_desktop_server_sessions_api():
-    with DesktopServer() as server:
+def test_desktop_server_sessions_api(tmp_path):
+    with DesktopServer(workspace=tmp_path) as server:
         # POST new user session
         new_sess_payload = json.dumps({
             "id": "test-sess-1",
@@ -204,7 +204,7 @@ def _post_chat(server: DesktopServer, payload: dict):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def test_desktop_chat_mode_chat_does_not_run_controller(monkeypatch):
+def test_desktop_chat_mode_chat_does_not_run_controller(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
 
     calls = {"chat": 0}
@@ -225,7 +225,7 @@ def test_desktop_chat_mode_chat_does_not_run_controller(monkeypatch):
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
     monkeypatch.setattr("local_coding_agent.controller.Controller", _FakeController)
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder", "mode": "chat"})
     assert data["mode"] == "chat"
     assert data["message"] == "hello from fake"
@@ -233,7 +233,7 @@ def test_desktop_chat_mode_chat_does_not_run_controller(monkeypatch):
     assert controller_runs == []  # Controller must NOT run for chat mode
 
 
-def test_desktop_chat_mode_build_requires_explicit_scope(monkeypatch):
+def test_desktop_chat_mode_build_requires_explicit_scope(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
 
     controller_runs = []
@@ -252,14 +252,14 @@ def test_desktop_chat_mode_build_requires_explicit_scope(monkeypatch):
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
     monkeypatch.setattr("local_coding_agent.controller.Controller", _FakeController)
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {"prompt": "fix the bug", "profile": "qwen2.5-coder", "mode": "build"})
     assert data["status"] == "needs_context"
     assert data["mode"] == "build"
     assert controller_runs == []
 
 
-def test_desktop_chat_mode_plan_returns_plan_artifact(monkeypatch):
+def test_desktop_chat_mode_plan_returns_plan_artifact(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
 
     ctor_kwargs = []
@@ -283,7 +283,7 @@ def test_desktop_chat_mode_plan_returns_plan_artifact(monkeypatch):
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
     monkeypatch.setattr("local_coding_agent.controller.Controller", _FakeController)
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {
             "prompt": "plan the refactor", "profile": "qwen2.5-coder", "mode": "plan",
             "files": ["a.py"],
@@ -361,7 +361,7 @@ def _get_json_sessions(server: DesktopServer) -> list[dict]:
         return json.loads(resp.read().decode("utf-8"))["sessions"]
 
 
-def test_desktop_chat_mode_hybrid_resolves(monkeypatch):
+def test_desktop_chat_mode_hybrid_resolves(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
     import local_coding_agent.mode_router as mode_router
 
@@ -376,7 +376,7 @@ def test_desktop_chat_mode_hybrid_resolves(monkeypatch):
         "classify_fast",
         lambda prompt, current_mode=None: classify_calls.append(prompt) or "chat",
     )
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         # no mode -> hybrid -> classifier resolves to a concrete mode
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
     assert data["mode"] == "chat"
@@ -385,7 +385,7 @@ def test_desktop_chat_mode_hybrid_resolves(monkeypatch):
     assert classify_calls == ["hello there"]
 
 
-def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch):
+def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
     import local_coding_agent.mode_router as mode_router
 
@@ -400,7 +400,7 @@ def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch):
         "classify_fast",
         lambda prompt, current_mode=None: classify_calls.append(prompt) or "chat",
     )
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder", "mode": "bogus"})
     assert data["mode"] == "chat"
     assert data["status"] == "completed"
@@ -408,7 +408,7 @@ def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch):
     assert classify_calls == ["hello there"]
 
 
-def test_desktop_chat_hybrid_uses_small_model_router(monkeypatch):
+def test_desktop_chat_hybrid_uses_small_model_router(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
 
     controller_runs = []
@@ -439,7 +439,7 @@ def test_desktop_chat_hybrid_uses_small_model_router(monkeypatch):
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
     monkeypatch.setattr("local_coding_agent.controller.Controller", _FakeController)
     monkeypatch.setattr("local_coding_agent.mode_router.build_mode_router", fake_build_router)
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
     assert data["mode"] == "chat"  # router wins over heuristic
     assert data["message"] == "x"
@@ -447,7 +447,7 @@ def test_desktop_chat_hybrid_uses_small_model_router(monkeypatch):
     assert controller_runs == []  # Controller must NOT run for chat
 
 
-def test_desktop_chat_hybrid_router_build_failure_falls_back(monkeypatch):
+def test_desktop_chat_hybrid_router_build_failure_falls_back(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
     import local_coding_agent.mode_router as mode_router
 
@@ -469,7 +469,7 @@ def test_desktop_chat_hybrid_router_build_failure_falls_back(monkeypatch):
         lambda prompt, current_mode=None: classify_calls.append(prompt) or "chat",
     )
     monkeypatch.setattr("local_coding_agent.mode_router.build_mode_router", broken_build_router)
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
     assert build_calls == [((), None)]
     assert classify_calls == ["hello there"]
@@ -666,7 +666,7 @@ def test_desktop_detect_test_checks_uses_declared_runner(tmp_path):
     assert h.detect_test_checks(str(tmp_path)) == []
 
 
-def test_desktop_chat_completion_backend_failure_not_masked(monkeypatch):
+def test_desktop_chat_completion_backend_failure_not_masked(monkeypatch, tmp_path):
     # A dead backend must surface a failure, never the canned "Connected"
     # greeting (which previously lied while Ollama was offline).
     import local_coding_agent.desktop.server._handlers as h
@@ -676,7 +676,7 @@ def test_desktop_chat_completion_backend_failure_not_masked(monkeypatch):
             raise RuntimeError("connection refused")
 
     monkeypatch.setattr(h, "build_client", lambda profile: _DeadClient())
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         data = _post_chat(server, {"prompt": "tell me a joke", "profile": "qwen2.5-coder", "mode": "chat"})
     assert data["status"] == "failed"
     assert "connection refused" in data["error"]
@@ -1293,7 +1293,7 @@ def test_cli_desktop_parser():
 
 
 def test_desktop_server_model_scanner_endpoints(tmp_path):
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         # 1. Test POST /api/models/add_dir
         add_req = urllib.request.Request(
             f"{server.url}/api/models/add_dir",
@@ -1487,12 +1487,12 @@ def test_handle_server_stop_uses_terminate_on_posix(tmp_path, monkeypatch):
         assert calls == {"terminate": 1, "wait": 1}
 
 
-def test_v1_models_merges_backends(monkeypatch):
+def test_v1_models_merges_backends(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
 
     monkeypatch.setattr(h.DesktopRequestHandler, "_list_llama_model_ids", lambda self: ["Ling-3.0-tiny-Q6_K"])
     monkeypatch.setattr(h.DesktopRequestHandler, "_list_ollama_model_tags", lambda self: ["qwen2.5-coder:latest"])
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         req = urllib.request.Request(f"{server.url}/v1/models")
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -1504,7 +1504,7 @@ def test_v1_models_merges_backends(monkeypatch):
     assert owners["qwen2.5-coder:latest"] == "ollama"
 
 
-def test_v1_chat_completions_proxies_to_backend(monkeypatch):
+def test_v1_chat_completions_proxies_to_backend(monkeypatch, tmp_path):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1538,7 +1538,7 @@ def test_v1_chat_completions_proxies_to_backend(monkeypatch):
             "_resolve_v1_target",
             lambda self, model_id: ("127.0.0.1", httpd.server_address[1]),
         )
-        with DesktopServer() as server:
+        with DesktopServer(workspace=tmp_path) as server:
             payload = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
             req = urllib.request.Request(
                 f"{server.url}/v1/chat/completions",
@@ -1556,12 +1556,12 @@ def test_v1_chat_completions_proxies_to_backend(monkeypatch):
         httpd.server_close()
 
 
-def test_v1_chat_completions_unknown_model_is_prescriptive_404(monkeypatch):
+def test_v1_chat_completions_unknown_model_is_prescriptive_404(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
 
     monkeypatch.setattr(h.DesktopRequestHandler, "_list_llama_model_ids", lambda self: [])
     monkeypatch.setattr(h.DesktopRequestHandler, "_list_ollama_model_tags", lambda self: [])
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         payload = json.dumps({"model": "nope", "messages": []}).encode("utf-8")
         req = urllib.request.Request(
             f"{server.url}/v1/chat/completions",
@@ -2566,7 +2566,7 @@ def test_task_apply_and_rollback_refresh_buttons_of_both_panes_and_name_files():
       askDialog = async () => true;
       SESSIONS = [{{ id: 'sess1', type: 'user', prompt: 'add y', message: 'Added y.', patch: {json.dumps(chat_patch)}, file: 'calc.py', files: ['calc.py'], checks: ['pytest'], status: 'Ready' }}];
       activeSession = SESSIONS[0];
-      TASKS = [{{ id: 'taskok', status: 'accepted', goal: 'edit other', patch: {json.dumps(task_patch)}, files: ['other.py'], checks: ['pytest'] }}];
+      TASKS = [{{ id: 'taskok', status: 'accepted', version: 'v-taskok', goal: 'edit other', patch: {json.dumps(task_patch)}, files: ['other.py'], checks: ['pytest'] }}];
       const taskRollbackEnabled = () => /data-task-action="rollback" class="btn" >/.test(elements.taskQueueList.innerHTML);
       const out = {{}};
 

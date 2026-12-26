@@ -23,8 +23,505 @@ from local_coding_agent.controller import Controller
 from local_coding_agent.quality import run_quality
 from local_coding_agent.task import TaskEnvelope
 
-FIXTURES_DIR = Path(__file__).parent / "fixtures" / "replay"
-FIXTURE_PATHS = sorted(FIXTURES_DIR.glob("*.json"))
+REPLAY_SCENARIOS = [{'name': 'invented_api_repair',
+  'description': 'A synthetic Python check script emits a compiler-style CS0117 diagnostic for an invented '
+                 'property on Item; the repaired candidate uses only the declared property and passes. The '
+                 'script does not compile C#.',
+  'source': 'synthetic fixture',
+  'tags': ['invented_api', 'csharp', 'repair', 'scratch'],
+  'task': {'id': 'replay-invented-api',
+           'goal': 'Configure the item in src/widget.cs.',
+           'files': ['src/widget.cs'],
+           'checks': ['{python} check_widget.py']},
+  'controller': {'max_turns': 4, 'max_retries': 1, 'max_repair_rounds': 2},
+  'workspace': {'src/widget.cs': ['public class Widget',
+                                  '{',
+                                  '    public void Configure()',
+                                  '    {',
+                                  '        var item = new Item();',
+                                  '    }',
+                                  '}'],
+                'check_widget.py': ['from pathlib import Path',
+                                    'import sys',
+                                    '',
+                                    'text = Path("src/widget.cs").read_text(encoding="utf-8")',
+                                    'if "Color" in text:',
+                                    '    print("src/widget.cs(5,9): error CS0117: \'Item\' does not contain '
+                                    'a definition for \'Color\'")',
+                                    '    sys.exit(1)',
+                                    'if text.count("{") != text.count("}") or text.count("(") != '
+                                    'text.count(")"):',
+                                    '    print("src/widget.cs(5,9): error CS1026: ) expected")',
+                                    '    sys.exit(1)',
+                                    'if "new Item" not in text:',
+                                    '    print("src/widget.cs(5,9): error CS1003: Syntax error, \'new Item\' '
+                                    'expected")',
+                                    '    sys.exit(1)',
+                                    'sys.exit(0)']},
+  'responses': [{'message': {'role': 'assistant',
+                             'content_json': {'status': 'candidate',
+                                              'summary': 'Set the color on the new item.',
+                                              'edits': [{'file': 'src/widget.cs',
+                                                         'search': '        var item = new Item();',
+                                                         'replace': '        var item = new Item\n'
+                                                                    '        {\n'
+                                                                    '            Color = "red",\n'
+                                                                    '            Size = 3\n'
+                                                                    '        };'}],
+                                              'checks': [],
+                                              'risks': []}}},
+                {'message': {'role': 'assistant',
+                             'content_json': {'status': 'candidate',
+                                              'summary': 'Use only the declared property.',
+                                              'edits': [{'file': 'src/widget.cs',
+                                                         'search': '        var item = new Item();',
+                                                         'replace': '        var item = new Item\n'
+                                                                    '        {\n'
+                                                                    '            Name = "sample"\n'
+                                                                    '        };'}],
+                                              'checks': [],
+                                              'risks': []}}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 2,
+               'patch_equals': 'diff --git a/src/widget.cs b/src/widget.cs\n'
+                               '--- a/src/widget.cs\n'
+                               '+++ b/src/widget.cs\n'
+                               '@@ -5,1 +5,4 @@\n'
+                               '-        var item = new Item();\n'
+                               '+        var item = new Item\n'
+                               '+        {\n'
+                               '+            Name = "sample"\n'
+                               '+        };\n',
+               'patch_absent': 'Color',
+               'changed_files': ['src/widget.cs'],
+               'validation_valid': True,
+               'checks_passed': True,
+               'audit_events_include': ['post_apply_check', 'repair_feedback'],
+               'audit_counts': {'post_apply_check': 2, 'repair_feedback': 1},
+               'scratch_runs': 2,
+               'executor_calls': {},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'user',
+                                  'contains': ['TEST_CHECK_FAILED', 'CS0117', 'Color']}]}},
+ {'name': 'lost_closing_paren_csharp',
+  'description': 'A synthetic Python check script reports CS1026 for candidates that lose a closing '
+                 'parenthesis; repair feedback is returned and the repair budget is exhausted without a '
+                 'cached verdict because the second candidate differs. The script does not compile C#.',
+  'source': 'synthetic fixture',
+  'tags': ['lost_closing_paren', 'csharp', 'repair', 'scratch'],
+  'task': {'id': 'replay-lost-paren',
+           'goal': 'Configure the item runner in src/widget.cs.',
+           'files': ['src/widget.cs'],
+           'checks': ['{python} check_widget.py']},
+  'controller': {'max_turns': 4, 'max_retries': 1, 'max_repair_rounds': 1},
+  'workspace': {'src/widget.cs': ['public class Widget',
+                                  '{',
+                                  '    public void Configure()',
+                                  '    {',
+                                  '        var item = new Item();',
+                                  '    }',
+                                  '}'],
+                'check_widget.py': ['from pathlib import Path',
+                                    'import sys',
+                                    '',
+                                    'text = Path("src/widget.cs").read_text(encoding="utf-8")',
+                                    'if text.count("(") != text.count(")"):',
+                                    '    print("src/widget.cs(7,13): error CS1026: ) expected")',
+                                    '    sys.exit(1)',
+                                    'if "new Item" not in text:',
+                                    '    print("src/widget.cs(5,9): error CS1003: Syntax error, \'new Item\' '
+                                    'expected")',
+                                    '    sys.exit(1)',
+                                    'sys.exit(0)']},
+  'responses': [{'message': {'role': 'assistant',
+                             'content_json': {'status': 'candidate',
+                                              'summary': 'Add the item runner.',
+                                              'edits': [{'file': 'src/widget.cs',
+                                                         'search': '        var item = new Item();',
+                                                         'replace': '        var item = new Item\n'
+                                                                    '        {\n'
+                                                                    '            Run = new Builder((a, b) '
+                                                                    '=>\n'
+                                                                    '            {\n'
+                                                                    '                Work();\n'
+                                                                    '            }\n'
+                                                                    '        };'}],
+                                              'checks': [],
+                                              'risks': []}}},
+                {'message': {'role': 'assistant',
+                             'content_json': {'status': 'candidate',
+                                              'summary': 'Try another item runner.',
+                                              'edits': [{'file': 'src/widget.cs',
+                                                         'search': '        var item = new Item();',
+                                                         'replace': '        var item = new Item\n'
+                                                                    '        {\n'
+                                                                    '            Run = new Builder((a, b) '
+                                                                    '=>\n'
+                                                                    '            {\n'
+                                                                    '                Step();\n'
+                                                                    '            }\n'
+                                                                    '        };'}],
+                                              'checks': [],
+                                              'risks': []}}}],
+  'expected': {'status': 'rejected',
+               'error_kind': 'repair_budget_exhausted',
+               'model_calls': 2,
+               'patch_equals': 'diff --git a/src/widget.cs b/src/widget.cs\n'
+                               '--- a/src/widget.cs\n'
+                               '+++ b/src/widget.cs\n'
+                               '@@ -5,1 +5,7 @@\n'
+                               '-        var item = new Item();\n'
+                               '+        var item = new Item\n'
+                               '+        {\n'
+                               '+            Run = new Builder((a, b) =>\n'
+                               '+            {\n'
+                               '+                Work();\n'
+                               '+            }\n'
+                               '+        };\n',
+               'changed_files': ['src/widget.cs'],
+               'validation_valid': True,
+               'checks_passed': False,
+               'audit_events_include': ['post_apply_check', 'repair_feedback'],
+               'audit_events_absent': ['scratch_duplicate_skipped'],
+               'audit_counts': {'post_apply_check': 2, 'repair_feedback': 1},
+               'scratch_runs': 2,
+               'executor_calls': {},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'user',
+                                  'contains': ['TEST_CHECK_FAILED', 'CS1026', '(7,13)']}]}},
+ {'name': 'malformed_tool_json_recovery',
+  'description': 'A truncated tool-call JSON argument string is fed back as invalid_json; the malformed call '
+                 'is never executed and the model recovers with a valid final JSON.',
+  'source': 'synthetic fixture',
+  'tags': ['malformed_json', 'truncated_json', 'tool_error'],
+  'task': {'id': 'replay-malformed-tool-json',
+           'goal': 'Inspect src/value.py and report whether a change is needed.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 4, 'max_retries': 0, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'id': 'call-1',
+                                             'function': {'name': 'read_file',
+                                                          'arguments': '{"path": "src/value.py"'}}]}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"No change '
+                                        'needed.","patch":"","checks":[],"risks":[]}'}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 2,
+               'patch_equals': '',
+               'changed_files': [],
+               'validation_valid': True,
+               'audit_events_include': ['tool_json_error', 'tool_result'],
+               'audit_events_absent': ['tool_call'],
+               'audit_counts': {'tool_json_error': 1, 'tool_result': 1},
+               'scratch_runs': 0,
+               'executor_calls': {},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'tool',
+                                  'tool_name': 'unknown',
+                                  'contains': ['invalid_json', 'error_code']}]}},
+ {'name': 'missing_arguments_tool_error',
+  'description': 'Missing required tool arguments return two structured policy errors on separate turns; the '
+                 'model continues to a valid final answer.',
+  'source': 'synthetic fixture',
+  'tags': ['missing_arguments', 'tool_policy_error'],
+  'task': {'id': 'replay-missing-args',
+           'goal': 'Inspect src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 5, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'read_file', 'arguments': {}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch', 'arguments': {}}}]}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"No change '
+                                        'needed.","patch":"","checks":[],"risks":[]}'}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 3,
+               'patch_equals': '',
+               'changed_files': [],
+               'validation_valid': True,
+               'audit_events_include': ['tool_policy_error'],
+               'audit_counts': {'tool_policy_error': 2, 'tool_call': 2},
+               'scratch_runs': 0,
+               'executor_calls': {'read_file': 1, 'propose_patch': 1},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'tool',
+                                  'tool_name': 'read_file',
+                                  'contains': ['path must be a non-empty string']},
+                                 {'turn': 3,
+                                  'role': 'tool',
+                                  'tool_name': 'propose_patch',
+                                  'contains': ['ERR_MISSING_CHANGES', 'patch or edits must be provided']}]}},
+ {'name': 'patch_and_edits_tool_error',
+  'description': 'propose_patch with both patch and edits is rejected with a structured ERR_DUAL_FORMAT '
+                 'prescription; the model can continue and the accepted answer carries no patch.',
+  'source': 'synthetic fixture',
+  'tags': ['dual_patch_edits', 'tool_policy_error'],
+  'task': {'id': 'replay-dual-patch-edits',
+           'goal': 'Change VALUE in src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 4, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch',
+                                                          'arguments': {'patch': 'diff --git a/src/value.py '
+                                                                                 'b/src/value.py\n',
+                                                                        'edits': [{'file': 'src/value.py',
+                                                                                   'search': 'VALUE = 1\n',
+                                                                                   'replace': 'VALUE = '
+                                                                                              '2\n'}]}}}]}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"No change '
+                                        'needed.","patch":"","checks":[],"risks":[]}'}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 2,
+               'patch_equals': '',
+               'changed_files': [],
+               'validation_valid': True,
+               'audit_events_include': ['tool_policy_error'],
+               'audit_counts': {'tool_policy_error': 1},
+               'scratch_runs': 0,
+               'executor_calls': {'propose_patch': 1},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'tool',
+                                  'tool_name': 'propose_patch',
+                                  'contains': ['ERR_DUAL_FORMAT', 'not both']}]}},
+ {'name': 'repeated_propose_patch_rejected',
+  'description': 'Three identical rejected propose_patch calls: the first returns the rejection, the second '
+                 'returns a repeat hint while preserving the earlier rejection in history, and the third '
+                 'aborts with duplicate_tool_call.',
+  'source': 'synthetic fixture',
+  'tags': ['repeated_propose_patch', 'duplicate_tool_call'],
+  'task': {'id': 'replay-repeated-patch-rejected',
+           'goal': 'Change VALUE in src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 5, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch',
+                                                          'arguments': {'edits': [{'file': 'src/value.py',
+                                                                                   'search': 'MISSING = 1\n',
+                                                                                   'replace': 'MISSING = '
+                                                                                              '2\n'}]}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch',
+                                                          'arguments': {'edits': [{'file': 'src/value.py',
+                                                                                   'search': 'MISSING = 1\n',
+                                                                                   'replace': 'MISSING = '
+                                                                                              '2\n'}]}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch',
+                                                          'arguments': {'edits': [{'file': 'src/value.py',
+                                                                                   'search': 'MISSING = 1\n',
+                                                                                   'replace': 'MISSING = '
+                                                                                              '2\n'}]}}}]}}],
+  'expected': {'status': 'failed',
+               'error_kind': 'duplicate_tool_call',
+               'error_message_contains': 'repeated tool call: propose_patch',
+               'model_calls': 3,
+               'patch_equals': '',
+               'audit_events_include': ['tool_call_repeat_instruction'],
+               'audit_events_absent': ['tool_call_skipped_duplicate'],
+               'audit_counts': {'tool_call': 1, 'tool_call_repeat_instruction': 1, 'tool_result': 2},
+               'scratch_runs': 0,
+               'executor_calls': {'propose_patch': 1},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'tool',
+                                  'tool_name': 'propose_patch',
+                                  'contains': ['propose_patch rejected', 'edit search block not found']},
+                                 {'turn': 3,
+                                  'role': 'tool',
+                                  'tool_name': 'propose_patch',
+                                  'contains': ['propose_patch rejected', 'edit search block not found']},
+                                 {'turn': 3,
+                                  'role': 'tool',
+                                  'tool_name': 'propose_patch',
+                                  'contains': ['repeat gives no new information']}]}},
+ {'name': 'repeated_propose_patch_valid_cached',
+  'description': 'A repeated propose_patch after a valid patch returns the cached full patch without '
+                 'executing the tool twice; final JSON reuses the patch.',
+  'source': 'synthetic fixture',
+  'tags': ['repeated_propose_patch', 'cached_result'],
+  'task': {'id': 'replay-repeated-patch-valid',
+           'goal': 'Change VALUE to 2 in src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 5, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch',
+                                                          'arguments': {'edits': [{'file': 'src/value.py',
+                                                                                   'search': 'VALUE = 1\n',
+                                                                                   'replace': 'VALUE = '
+                                                                                              '2\n'}]}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'propose_patch',
+                                                          'arguments': {'edits': [{'file': 'src/value.py',
+                                                                                   'search': 'VALUE = 1\n',
+                                                                                   'replace': 'VALUE = '
+                                                                                              '2\n'}]}}}]}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"Updated '
+                                        'VALUE.","patch":"","checks":[],"risks":[]}'}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 3,
+               'patch_equals': 'diff --git a/src/value.py b/src/value.py\n'
+                               '--- a/src/value.py\n'
+                               '+++ b/src/value.py\n'
+                               '@@ -1,1 +1,1 @@\n'
+                               '-VALUE = 1\n'
+                               '+VALUE = 2\n',
+               'changed_files': ['src/value.py'],
+               'validation_valid': True,
+               'audit_events_include': ['tool_call_skipped_duplicate', 'patch_reused_from_tool_proposal'],
+               'audit_events_absent': ['tool_call_repeat_instruction'],
+               'audit_counts': {'tool_call': 1, 'tool_call_skipped_duplicate': 1, 'tool_result': 2},
+               'scratch_runs': 0,
+               'executor_calls': {'propose_patch': 1},
+               'propose_patch_payloads_match_patch': True,
+               'turn_messages': [{'turn': 3,
+                                  'role': 'tool',
+                                  'tool_name': 'propose_patch',
+                                  'contains': ['already executed with valid patch']}]}},
+ {'name': 'repeated_search_text',
+  'description': 'Three identical search_text calls: the first executes, the second gets a repeat hint, and '
+                 'the third trips the duplicate guard with duplicate_tool_call.',
+  'source': 'synthetic fixture',
+  'tags': ['repeated_search_text', 'duplicate_tool_call'],
+  'task': {'id': 'replay-repeated-search',
+           'goal': 'Find VALUE in src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 5, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\nOTHER = 2\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'search_text',
+                                                          'arguments': {'query': 'VALUE',
+                                                                        'paths': ['src/value.py']}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'search_text',
+                                                          'arguments': {'query': 'VALUE',
+                                                                        'paths': ['src/value.py']}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'search_text',
+                                                          'arguments': {'query': 'VALUE',
+                                                                        'paths': ['src/value.py']}}}]}}],
+  'expected': {'status': 'failed',
+               'error_kind': 'duplicate_tool_call',
+               'error_message_contains': 'repeated tool call: search_text',
+               'model_calls': 3,
+               'patch_equals': '',
+               'audit_events_include': ['tool_call_repeat_instruction'],
+               'audit_counts': {'tool_call': 1, 'tool_call_repeat_instruction': 1, 'tool_result': 2},
+               'scratch_runs': 0,
+               'executor_calls': {'search_text': 1},
+               'turn_messages': [{'turn': 2,
+                                  'role': 'tool',
+                                  'tool_name': 'search_text',
+                                  'contains': ['VALUE = 1']},
+                                 {'turn': 3,
+                                  'role': 'tool',
+                                  'tool_name': 'search_text',
+                                  'contains': ['repeat gives no new information']}]}},
+ {'name': 'retry_budget_exhausted_invalid_json',
+  'description': 'Two malformed final answers exhaust the retry budget and return the structured escalation '
+                 'without writing files.',
+  'source': 'synthetic fixture',
+  'tags': ['malformed_json', 'retry_budget', 'final_json'],
+  'task': {'id': 'replay-retry-exhausted',
+           'goal': 'Return a candidate result for src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 4, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant', 'content': '{"status":"candidate","summary":"cut off'}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"still broken'}}],
+  'expected': {'status': 'failed',
+               'error_kind': 'retry_budget_exhausted',
+               'error_message_contains': 'invalid_json',
+               'model_calls': 2,
+               'patch_equals': '',
+               'audit_events_include': ['retry', 'escalation'],
+               'audit_events_absent': ['candidate_validated'],
+               'audit_counts': {'retry': 1, 'escalation': 1},
+               'escalation_reason': 'invalid_json',
+               'escalation_attempts': 2,
+               'scratch_runs': 0,
+               'executor_calls': {},
+               'turn_messages': [{'turn': 2, 'role': 'user', 'contains': ['ОШИБКА JSON']}]}},
+ {'name': 'search_helper_outside_allowlist',
+  'description': 'Two searches outside the task allowlist return tool policy prescriptions without exposing '
+                 'the forbidden file content; the model then concludes.',
+  'source': 'synthetic fixture',
+  'tags': ['helper_outside_allowlist', 'tool_policy_error'],
+  'task': {'id': 'replay-helper-outside-allowlist',
+           'goal': 'Implement the helper in src/app.py.',
+           'files': ['src/app.py'],
+           'checks': []},
+  'controller': {'max_turns': 5, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/app.py': ['def run():', '    return 1'],
+                'src/private_helper.py': 'HELPER_MARKER = "hidden-helper-body"\n'},
+  'responses': [{'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'search_text',
+                                                          'arguments': {'query': 'helper',
+                                                                        'paths': ['src']}}}]}},
+                {'message': {'role': 'assistant',
+                             'tool_calls': [{'function': {'name': 'search_text',
+                                                          'arguments': {'query': 'helper',
+                                                                        'paths': ['src/private_helper.py']}}}]}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"Helper is outside the '
+                                        'allowlist.","patch":"","checks":[],"risks":[]}'}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 3,
+               'patch_equals': '',
+               'changed_files': [],
+               'validation_valid': True,
+               'audit_events_include': ['tool_policy_error'],
+               'audit_counts': {'tool_policy_error': 2, 'tool_call': 2},
+               'scratch_runs': 0,
+               'executor_calls': {'search_text': 2},
+               'forbidden_in_history': ['HELPER_MARKER', 'hidden-helper-body'],
+               'turn_messages': [{'turn': 2,
+                                  'role': 'tool',
+                                  'tool_name': 'search_text',
+                                  'contains': ['ERR_FILE_FORBIDDEN', 'path is outside task allowlist: src']},
+                                 {'turn': 3,
+                                  'role': 'tool',
+                                  'tool_name': 'search_text',
+                                  'contains': ['ERR_FILE_FORBIDDEN', 'src/private_helper.py']}]}},
+ {'name': 'truncated_final_json_retry',
+  'description': 'A truncated final JSON answer without finish_reason metadata gets a JSON syntax retry; the '
+                 'second answer is valid.',
+  'source': 'synthetic fixture',
+  'tags': ['malformed_json', 'truncated_json', 'final_json'],
+  'task': {'id': 'replay-truncated-final',
+           'goal': 'Return a candidate result for src/value.py.',
+           'files': ['src/value.py'],
+           'checks': []},
+  'controller': {'max_turns': 4, 'max_retries': 1, 'max_repair_rounds': 0},
+  'workspace': {'src/value.py': 'VALUE = 1\n'},
+  'responses': [{'message': {'role': 'assistant', 'content': '{"status":"candidate","summary":"cut off'}},
+                {'message': {'role': 'assistant',
+                             'content': '{"status":"candidate","summary":"No change '
+                                        'needed.","patch":"","checks":[],"risks":[]}'}}],
+  'expected': {'status': 'accepted',
+               'model_calls': 2,
+               'patch_equals': '',
+               'changed_files': [],
+               'validation_valid': True,
+               'audit_events_include': ['retry', 'candidate_validated'],
+               'audit_counts': {'retry': 1, 'candidate_validated': 1},
+               'scratch_runs': 0,
+               'executor_calls': {},
+               'turn_messages': [{'turn': 2, 'role': 'user', 'contains': ['ОШИБКА JSON', 'JSON-объект']}]}}]
 
 
 @pytest.fixture(autouse=True)
@@ -119,13 +616,6 @@ def _task_for(spec: dict) -> TaskEnvelope:
         checks.append(command.replace("{python}", f'"{sys.executable}"'))
     mapping["checks"] = checks
     return TaskEnvelope.from_mapping(mapping)
-
-
-def load_fixture(path: Path) -> dict:
-    with path.open(encoding="utf-8") as handle:
-        fixture = json.load(handle)
-    fixture["_path"] = path
-    return fixture
 
 
 def _run_fixture(fixture: dict, workspace_dir: Path, model: ReplayModel,
@@ -293,19 +783,18 @@ def _assert_expected(fixture: dict, result: dict, model: ReplayModel, counts: di
 
 
 @pytest.mark.parametrize(
-    "fixture_path", FIXTURE_PATHS, ids=[path.stem for path in FIXTURE_PATHS]
+    "fixture", REPLAY_SCENARIOS, ids=[item["name"] for item in REPLAY_SCENARIOS]
 )
-def test_offline_replay_fixture(fixture_path, tmp_path, monkeypatch):
-    fixture = load_fixture(fixture_path)
+def test_offline_replay_fixture(fixture, tmp_path, monkeypatch):
     counts = _instrument_replay(monkeypatch)
-    result, model = replay_fixture(fixture, tmp_path)
+    result, model = replay_fixture(copy.deepcopy(fixture), tmp_path)
     _assert_expected(fixture, result, model, counts)
 
 
 def test_lost_closing_paren_cache_reuses_failed_verdict_only_for_unchanged_inputs(
     tmp_path, monkeypatch
 ):
-    fixture = load_fixture(FIXTURES_DIR / "lost_closing_paren_csharp.json")
+    fixture = next(item for item in REPLAY_SCENARIOS if item["name"] == "lost_closing_paren_csharp")
     broken = copy.deepcopy(fixture["responses"][0])
     repeated_responses = [copy.deepcopy(broken), copy.deepcopy(broken)]
     expected_patch = fixture["expected"]["patch_equals"]
@@ -360,30 +849,32 @@ def test_replay_socket_is_blocked_by_autouse_fixture():
         socket.socket()
 
 
-def test_fixture_corpus_covers_s38_regression_scenarios():
-    tags = set()
-    names = set()
-    for path in FIXTURE_PATHS:
-        fixture = load_fixture(path)
-        names.add(fixture["name"])
-        tags.update(fixture.get("tags", []))
-        assert fixture.get("source"), path.name
-    assert len(names) == len(FIXTURE_PATHS)
-    assert names == {path.stem for path in FIXTURE_PATHS}
-    assert names == {
-        "invented_api_repair",
-        "lost_closing_paren_csharp",
-        "malformed_tool_json_recovery",
-        "missing_arguments_tool_error",
-        "patch_and_edits_tool_error",
-        "repeated_propose_patch_rejected",
-        "repeated_propose_patch_valid_cached",
-        "repeated_search_text",
-        "retry_budget_exhausted_invalid_json",
-        "search_helper_outside_allowlist",
-        "truncated_final_json_retry",
-    }
-    required = {
+REQUIRED_REPLAY_SCENARIOS = {
+    "invented_api_repair": ("accepted", "invented_api"),
+    "lost_closing_paren_csharp": ("rejected", "lost_closing_paren"),
+    "malformed_tool_json_recovery": ("accepted", "malformed_json"),
+    "missing_arguments_tool_error": ("accepted", "missing_arguments"),
+    "patch_and_edits_tool_error": ("accepted", "dual_patch_edits"),
+    "repeated_propose_patch_rejected": ("failed", "repeated_propose_patch"),
+    "repeated_propose_patch_valid_cached": ("accepted", "repeated_propose_patch"),
+    "repeated_search_text": ("failed", "repeated_search_text"),
+    "retry_budget_exhausted_invalid_json": ("failed", "retry_budget"),
+    "search_helper_outside_allowlist": ("accepted", "helper_outside_allowlist"),
+    "truncated_final_json_retry": ("accepted", "malformed_json"),
+}
+
+
+def test_replay_corpus_covers_required_synthetic_scenarios():
+    names = {item["name"] for item in REPLAY_SCENARIOS}
+    assert names == set(REQUIRED_REPLAY_SCENARIOS)
+    assert len(REPLAY_SCENARIOS) == len(REQUIRED_REPLAY_SCENARIOS)
+    for scenario in REPLAY_SCENARIOS:
+        assert scenario.get("source"), scenario["name"]
+        status, required_tag = REQUIRED_REPLAY_SCENARIOS[scenario["name"]]
+        assert scenario["expected"]["status"] == status, scenario["name"]
+        assert required_tag in scenario.get("tags", []), scenario["name"]
+    tags = {tag for item in REPLAY_SCENARIOS for tag in item.get("tags", [])}
+    required_tags = {
         "lost_closing_paren",
         "repeated_propose_patch",
         "repeated_search_text",
@@ -391,11 +882,10 @@ def test_fixture_corpus_covers_s38_regression_scenarios():
         "invented_api",
         "malformed_json",
     }
-    assert required <= tags, sorted(required - tags)
+    assert required_tags <= tags, sorted(required_tags - tags)
 
 
-def test_fixtures_are_anonymized_and_path_free():
-    fixtures_root = Path(__file__).parent / "fixtures"
+def test_replay_inputs_are_synthetic_and_path_free():
     private_patterns = [
         re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]"),
         re.compile(r"/Users/"),
@@ -408,9 +898,7 @@ def test_fixtures_are_anonymized_and_path_free():
         re.compile(r"Bearer\s+\S+", re.I),
         re.compile(r"(?:api[_-]?key|secret|password)\s*[:=]", re.I),
     ]
-    files = sorted(fixtures_root.rglob("*.json"))
-    assert files
-    for path in files:
-        text = path.read_text(encoding="utf-8")
-        for pattern in private_patterns:
-            assert not pattern.search(text), (path.name, pattern.pattern)
+    text = json.dumps(REPLAY_SCENARIOS, ensure_ascii=False)
+    assert text
+    for pattern in private_patterns:
+        assert not pattern.search(text), pattern.pattern

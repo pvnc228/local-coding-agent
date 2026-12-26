@@ -23,6 +23,11 @@ from .profiles import get_profile
 from .redaction import redact_data, redact_persisted_result, redact_result, redact_text
 from .stats import append_stats, default_stats_path
 from .task import TaskEnvelope
+from .task_queue_store import (
+    read_task_records_unlocked,
+    task_queue_lock,
+    write_task_records_unlocked,
+)
 from .quality import run_quality
 
 
@@ -176,6 +181,10 @@ class DelegationService:
                         for stale_key, stale_record in self._cache.items():
                             if stale_record.completed.is_set():
                                 self._cache.pop(stale_key)
+                                # Eviction must also leave persisted storage, otherwise
+                                # a later cache miss in this process reloads the evicted
+                                # result (and its old proposal version).
+                                self._save_persisted_locked(stale_key[1])
                                 break
                         else:
                             return self._policy_failure(
@@ -244,7 +253,7 @@ class DelegationService:
                     for reference in evicted:
                         if reference != request.workspace_ref:
                             self._save_persisted_locked(reference)
-                self._mirror_desktop_task(request, normalized, snapshot)
+                self._mirror_desktop_task(request, normalized, snapshot, version=cached.version)
             return copy.deepcopy(normalized)
         finally:
             if completion_event is not None and not controller_started.is_set():
@@ -255,6 +264,8 @@ class DelegationService:
         request: DelegationRequest,
         result: Mapping[str, Any],
         snapshot: Mapping[str, str | None] | None = None,
+        *,
+        version: str,
     ) -> None:
         """Surface a completed delegation in the desktop task panel.
 
@@ -263,22 +274,15 @@ class DelegationService:
         invisible there. This upstreams the same shared-file journal pattern as
         :func:`append_stats` so every delegation shows up in one place.
 
-        # ponytail: best-effort; never raises. Cross-process writers have no
-        lock, but a lost update on a dashboard record is not worth a lock file.
+        # ponytail: best-effort; never raises. The whole read-modify-write runs
+        # under the shared inter-process queue lock; an unreadable queue is left
+        # untouched instead of being replaced with an empty list.
         """
         workspace = self._workspaces.get(request.workspace_ref)
         if workspace is None:
             return
         path = Path(workspace) / ".local_agent_tasks.json"
         try:
-            tasks = []
-            if path.exists():
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(data, list):
-                        tasks = data
-                except Exception:
-                    tasks = []
             status = "accepted" if result.get("status") in ("accepted", "candidate") else "failed"
             error = result.get("error") or ""
             if isinstance(error, dict):
@@ -306,6 +310,7 @@ class DelegationService:
                 ],
                 "allow_test_edits": bool(request.task.allow_test_edits),
                 "test_files_policy": list(request.task.test_files),
+                "version": version,
             }
             record, redacted = redact_data(record)
             # The journal keeps only the masked display copy; Apply/retry refuse
@@ -316,9 +321,13 @@ class DelegationService:
             record["snapshot"] = dict(snapshot) if snapshot is not None else None
             if redacted:
                 record["redacted_secrets"] = redacted
-            tasks = [t for t in tasks if t.get("id") != record["id"]]
-            tasks.insert(0, record)
-            path.write_text(json.dumps(tasks[:100], indent=2, ensure_ascii=False), encoding="utf-8")
+            with task_queue_lock(path):
+                # Re-read under the lock so a concurrent Desktop writer's record
+                # (or status update) is merged instead of overwritten by a stale read.
+                tasks = read_task_records_unlocked(path)
+                tasks = [t for t in tasks if t.get("id") != record["id"]]
+                tasks.insert(0, record)
+                write_task_records_unlocked(path, tasks)
         except Exception:
             pass
 
@@ -575,6 +584,12 @@ class DelegationService:
                 or request.workspace_ref != workspace_ref
             ):
                 continue
+            stored_version = entry.get("version")
+            version = (
+                stored_version
+                if isinstance(stored_version, str) and stored_version.strip()
+                else os.urandom(16).hex()
+            )
             key = (caller_id, workspace_ref, request_id)
             if key not in self._cache:
                 sanitized, sanitized_count = redact_persisted_result(result)
@@ -588,18 +603,23 @@ class DelegationService:
                     request=request,
                     snapshot=dict(snapshot) if snapshot is not None else None,
                     request_redacted=request_redacted,
+                    version=version,
                 )
                 record.completed.set()
                 self._cache[key] = record
             else:
                 self._cache.move_to_end(key)
+        evicted_refs: set[str] = set()
         while len(self._cache) > self._max_cached_results:
             for key, record in self._cache.items():
                 if record.completed.is_set():
                     self._cache.pop(key)
+                    evicted_refs.add(key[1])
                     break
             else:
                 break
+        for reference in evicted_refs:
+            self._save_persisted_locked(reference)
 
     def _save_persisted_locked(self, workspace_ref: str) -> None:
         path = self._idempotency_path(workspace_ref)
@@ -630,6 +650,7 @@ class DelegationService:
                     "request": snapshot,
                     "result": persisted_result,
                     "snapshot": record.snapshot,
+                    "version": record.version,
                 }
             )
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")

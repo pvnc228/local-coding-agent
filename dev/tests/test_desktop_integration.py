@@ -523,6 +523,7 @@ def test_s08_task_storage_masks_goal_error_summary_and_checks_but_keeps_raw_patc
                 "files": ["a.py"],
                 "checks": [PASS_CHECK],
                 "task_id": accepted_id,
+                "version": accepted["version"],
             },
         )
         assert applied["status"] == "applied"
@@ -661,6 +662,7 @@ def test_delegated_mirror_keeps_masked_journal_refuses_replay_and_applies_litera
         "files": card["files"],
         "checks": card["checks"],
         "task_id": card["id"],
+        "version": card.get("version"),
         "allow_test_edits": card.get("allow_test_edits") is True,
         "test_files": card.get("test_files_policy") or [],
     }
@@ -771,6 +773,7 @@ def test_desktop_apply_rejects_old_card_after_same_request_id_is_recreated(tmp_p
             "files": card["files"],
             "checks": card["checks"],
             "task_id": card["id"],
+            "version": card.get("version"),
             "allow_test_edits": card.get("allow_test_edits") is True,
             "test_files": card.get("test_files_policy") or [],
         }
@@ -791,6 +794,147 @@ def test_desktop_apply_rejects_old_card_after_same_request_id_is_recreated(tmp_p
         rolled = _post(server, "/api/rollback", {})
         assert rolled["status"] == "rolled_back"
         assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_desktop_apply_version_binds_displayed_card_across_identical_recreated_proposal(tmp_path):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+    from local_coding_agent.task import TaskEnvelope
+
+    target = tmp_path / "a.py"
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+    context = tmp_path / "context.py"
+    context.write_text("v=1\n", encoding="utf-8")
+    check_script = tmp_path / "check_a.py"
+    check_script.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "text = Path('a.py').read_text(encoding='utf-8')\n"
+        "if 'VALUE = 2' not in text:\n"
+        "    sys.exit(1)\n"
+        "Path('apply.marker').write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=False)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=False)
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"],
+        cwd=tmp_path,
+        check=False,
+    )
+
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    )
+    check = f'"{sys.executable}" check_a.py'
+
+    class _Model:
+        def chat(self, messages, *, tools=None, response_format=None):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "status": "candidate",
+                        "summary": "update",
+                        "patch": patch,
+                        "checks": [],
+                        "risks": [],
+                    }),
+                }
+            }
+
+    service = DelegationService(
+        {"fixture": tmp_path}, model_factory=lambda profile: _Model(), max_cached_results=1
+    )
+
+    def delegate(request_id: str):
+        return service.delegate(
+            "caller",
+            DelegationRequest(
+                request_id=request_id,
+                workspace_ref="fixture",
+                model_profile="qwen2.5-1.5b",
+                task=TaskEnvelope(
+                    id=request_id,
+                    goal="update value",
+                    files=("a.py", "context.py"),
+                    checks=(check,),
+                    allow_test_edits=True,
+                    test_files=("qa/",),
+                ),
+            ),
+        )
+
+    assert delegate("reused-id")["status"] == "accepted"
+    with DesktopServer(workspace=tmp_path) as server:
+        def body_for(card: dict) -> dict:
+            return {
+                "patch": card["patch"],
+                "files": card["files"],
+                "checks": card["checks"],
+                "task_id": card["id"],
+                "version": card.get("version"),
+                "allow_test_edits": card.get("allow_test_edits") is True,
+                "test_files": card.get("test_files_policy") or [],
+            }
+
+        old_card = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}["reused-id"]
+        assert delegate("other-id")["status"] == "accepted"
+        context.write_text("v=2\n", encoding="utf-8")
+        assert delegate("reused-id")["status"] == "accepted"
+        new_card = {item["id"]: item for item in _get(server, "/api/tasks")["tasks"]}["reused-id"]
+
+        assert old_card["snapshot"] != new_card["snapshot"]
+        assert old_card["snapshot"]["context.py"] != new_card["snapshot"]["context.py"]
+        assert old_card["patch"] == new_card["patch"]
+        assert old_card["checks"] == new_card["checks"]
+        assert old_card["files"] == new_card["files"]
+        body_before = (target.read_bytes(), context.read_bytes(), check_script.read_bytes())
+
+        stale = _post(server, "/api/apply", body_for(old_card))
+        assert stale["status"] == "rejected", stale
+        assert stale["error_kind"] == "task_version_mismatch", stale
+        assert not (tmp_path / "apply.marker").exists()
+        assert (target.read_bytes(), context.read_bytes(), check_script.read_bytes()) == body_before
+        unchanged = {
+            item["id"]: item for item in _get(server, "/api/tasks")["tasks"]
+        }["reused-id"]
+        other = {
+            item["id"]: item for item in _get(server, "/api/tasks")["tasks"]
+        }["other-id"]
+        assert not unchanged.get("outcome") and not other.get("outcome")
+
+        applied = _post(server, "/api/apply", body_for(new_card))
+        assert applied["status"] == "applied", applied
+        assert old_card["version"] and new_card["version"]
+        assert old_card["version"] != new_card["version"]
+        assert "VALUE = 2" in target.read_text(encoding="utf-8")
+        assert (tmp_path / "apply.marker").exists()
+        recorded = {
+            item["id"]: item for item in _get(server, "/api/tasks")["tasks"]
+        }["reused-id"]
+        assert recorded["outcome"] == "applied"
+        marker_before = (tmp_path / "apply.marker").read_bytes()
+        target_before = target.read_bytes()
+
+        stale_while_applied = _post(server, "/api/apply", body_for(old_card))
+        assert stale_while_applied["status"] == "rejected"
+        assert stale_while_applied["error_kind"] == "task_version_mismatch"
+        assert target.read_bytes() == target_before
+        assert (tmp_path / "apply.marker").read_bytes() == marker_before
+        still_recorded = {
+            item["id"]: item for item in _get(server, "/api/tasks")["tasks"]
+        }["reused-id"]
+        assert still_recorded["outcome"] == "applied"
+
+        rolled = _post(server, "/api/rollback", {})
+        assert rolled["status"] == "rolled_back", rolled
+        assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert context.read_text(encoding="utf-8") == "v=2\n"
+        after_rollback = {
+            item["id"]: item for item in _get(server, "/api/tasks")["tasks"]
+        }["reused-id"]
+        assert after_rollback["outcome"] == "rolled_back"
 
 
 def test_s08_session_storage_masks_transcript_but_preserves_raw_patch_for_apply(tmp_path):

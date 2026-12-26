@@ -141,6 +141,85 @@ def test_run_quality_rechecks_when_workspace_inputs_change_between_samples(tmp_p
     assert result["verification"] == {"mode": "scratch", "rounds": 1}
 
 
+def test_run_quality_second_cache_tracks_mode_change_and_matches_fresh_verdict(tmp_path):
+    import os
+    import stat
+    import sys
+
+    from local_coding_agent.controller._scratch import verify_in_scratch
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    helper = workspace / "helper.py"
+    helper.write_text("WRONG\n", encoding="utf-8")
+    if os.name == "nt":
+        writable = stat.S_IWRITE | stat.S_IREAD
+        read_only = stat.S_IREAD
+        bit = "stat.S_IWRITE"
+    else:
+        writable = 0o755
+        read_only = 0o644
+        bit = "stat.S_IXUSR"
+    helper.chmod(writable)
+    counter = tmp_path / "runner_calls.txt"
+    (workspace / "check_runner.py").write_text(
+        "from pathlib import Path\n"
+        "import stat, sys\n"
+        f"with Path({counter.as_posix()!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('x')\n"
+        f"mode_ok = bool(Path('helper.py').stat().st_mode & {bit})\n"
+        "content_ok = Path('helper.py').read_text(encoding='utf-8') == 'MATCH'\n"
+        "sys.exit(0 if mode_ok and content_ok else 1)\n",
+        encoding="utf-8",
+    )
+    task = TaskEnvelope(
+        id="quality-mode-cache",
+        goal="fix",
+        files=("a.py",),
+        checks=(f'"{sys.executable}" check_runner.py',),
+    )
+    calls = []
+
+    class Model:
+        def chat(self, messages, *, tools=None, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                helper.chmod(read_only)
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "summary": "fix",
+                            "patch": "",
+                            "checks": [],
+                            "risks": [],
+                            "edits": [
+                                {"file": "a.py", "search": "VALUE = 1\n", "replace": "VALUE = 2\n"}
+                            ],
+                        }
+                    ),
+                }
+            }
+
+    try:
+        result = run_quality(
+            task,
+            lambda index: Controller(Model(), workspace, max_turns=1, max_repair_rounds=0),
+            samples=2,
+        )
+        assert len(calls) == 2
+        assert counter.read_text(encoding="utf-8") == "xx"
+        assert result["status"] == "rejected"
+        assert result["duplicates"] == 0
+        fresh = verify_in_scratch(workspace, result["patch"], task)
+        assert fresh.passed is False
+        assert counter.read_text(encoding="utf-8") == "xxx"
+    finally:
+        helper.chmod(writable)
+
+
 def test_samples_vary_instruction_without_changing_model_scope(tmp_path):
     task = setup(tmp_path)
     build = factory(tmp_path, [2, 3, 3], [])

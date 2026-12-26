@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -613,6 +614,131 @@ def test_init_mcp_dry_run_masks_neighbor_secrets_without_corrupting_config(tmp_p
     assert payload["ok"] is True
     assert "success-secret-value" not in out_ok.out + out_ok.err
     assert "[REDACTED]" in payload["args"]
+
+
+@pytest.mark.parametrize(
+    ("args_toml", "markers"),
+    [
+        ('["--token", "dummy-review-value"]', ["dummy-review-value"]),
+        ('["--verbose", "--token", "dummy-review-value"]', ["dummy-review-value"]),
+        ('["--token", "dummy review value"]', ["dummy review value"]),
+        ('["--token", "dummy,review,value"]', ["dummy,review,value"]),
+        ('["--token=dummy-equals-value"]', ["dummy-equals-value"]),
+        (
+            '["--api-key", "first-secret-value", "--verbose", '
+            '"--password=second-secret-value", "--token", "third-secret-value"]',
+            ["first-secret-value", "second-secret-value", "third-secret-value"],
+        ),
+        ('["--token", "-leading-dash-secret"]', ["-leading-dash-secret"]),
+    ],
+)
+def test_init_mcp_cli_dry_run_masks_neighbor_args_for_json_and_text(
+    tmp_path, args_toml, markers
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "config.toml"
+    raw = (
+        "[mcp_servers.other]\n"
+        'command = "other"\n'
+        f"args = {args_toml}\n"
+        'env = { API_KEY = "env-secret-value" }\n'
+    )
+    config_path.write_bytes(raw.encode("utf-8"))
+    all_markers = [*markers, "env-secret-value"]
+    for flags in (["--dry-run", "--json"], ["--dry-run"]):
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "local_coding_agent", "init-mcp",
+                "--client", "codex", "--workspace", str(workspace),
+                "--path", str(config_path), *flags,
+            ],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        combined = completed.stdout + completed.stderr
+        assert completed.returncode == 0, combined
+        for marker in all_markers:
+            assert marker not in combined, (flags, marker, combined[:500])
+        assert "[REDACTED]" in completed.stdout
+        assert "[mcp_servers.local-coding-agent]" in combined
+        if "--json" in flags:
+            payload = json.loads(completed.stdout)
+            assert payload["dry_run"] is True and payload["written"] is False
+            assert isinstance(payload["config"], str)
+        assert config_path.read_bytes() == raw.encode("utf-8")
+
+
+def test_init_mcp_cli_write_preserves_neighbor_values_and_hides_them_in_output(tmp_path):
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "config.toml"
+    neighbor_args = [
+        "--verbose", "--token", "write-token-secret", "--token=write-equals-secret",
+        "--normal", "value",
+    ]
+    raw = (
+        "[mcp_servers.other]\n"
+        'command = "other"\n'
+        'args = ["--verbose", "--token", "write-token-secret", '
+        '"--token=write-equals-secret", "--normal", "value"]\n'
+        'env = { API_KEY = "write-env-secret" }\n'
+    )
+    config_path.write_bytes(raw.encode("utf-8"))
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "local_coding_agent", "init-mcp",
+            "--client", "codex", "--workspace", str(workspace),
+            "--path", str(config_path), "--write", "--json",
+        ],
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode == 0, combined
+    for marker in ("write-token-secret", "write-equals-secret", "write-env-secret"):
+        assert marker not in combined, (marker, combined[:500])
+    assert json.loads(completed.stdout)["written"] is True
+    written = config_path.read_text(encoding="utf-8")
+    parsed = tomllib.loads(written)
+    assert parsed["mcp_servers"]["other"]["command"] == "other"
+    assert parsed["mcp_servers"]["other"]["args"] == neighbor_args
+    assert parsed["mcp_servers"]["other"]["env"] == {"API_KEY": "write-env-secret"}
+    assert "local-coding-agent" in parsed["mcp_servers"]
+
+
+def test_init_mcp_cli_config_error_hides_markers_and_does_not_touch_file(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path = tmp_path / "config.toml"
+    raw = (
+        "[mcp_servers.other]\n"
+        'command = "other"\n'
+        'args = ["--token", "dummy-error-marker"\n'
+    )
+    config_path.write_bytes(raw.encode("utf-8"))
+    for flags in (["--dry-run", "--json"], ["--dry-run"]):
+        completed = subprocess.run(
+            [
+                sys.executable, "-m", "local_coding_agent", "init-mcp",
+                "--client", "codex", "--workspace", str(workspace),
+                "--path", str(config_path), *flags,
+            ],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        combined = completed.stdout + completed.stderr
+        assert completed.returncode != 0
+        assert "dummy-error-marker" not in combined, combined[:500]
+        assert combined.strip()
+        if "--json" in flags:
+            payload = json.loads(completed.stdout)
+            assert payload["status"] == "failed" and payload["error"]
+        else:
+            assert "[ERROR]" in completed.stderr
+        assert config_path.read_bytes() == raw.encode("utf-8")
 
 
 def test_verify_reads_opencode_command_array_and_substitutes_workspace(tmp_path):

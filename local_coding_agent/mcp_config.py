@@ -96,29 +96,124 @@ def _sanitize_diagnostic_text(text: Any, args: Any = ()) -> str:
     return _mask_flag_values_in_text(rendered)
 
 
+def _mask_structured_config_entries(node: Any) -> Any:
+    if isinstance(node, dict):
+        masked: dict[Any, Any] = {}
+        for key, item in node.items():
+            if key in ("args", "command") and isinstance(item, list):
+                masked[key] = mask_sensitive_args(item)
+            else:
+                masked[key] = _mask_structured_config_entries(item)
+        return masked
+    if isinstance(node, list):
+        return [_mask_structured_config_entries(item) for item in node]
+    return node
+
+
+def _toml_display_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_display_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        pairs = ", ".join(
+            f"{_toml_key(str(key))} = {_toml_display_value(item)}"
+            for key, item in value.items()
+        )
+        return "{ " + pairs + " }"
+    if hasattr(value, "isoformat"):
+        return str(value.isoformat())
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _render_masked_toml_table(table: dict[str, Any], path: list[str]) -> list[str]:
+    lines: list[str] = []
+    if path:
+        lines.append("[" + ".".join(_toml_key(str(part)) for part in path) + "]")
+    subtables: list[tuple[str, dict[str, Any]]] = []
+    for key, value in table.items():
+        if isinstance(value, dict):
+            subtables.append((str(key), value))
+        else:
+            lines.append(f"{_toml_key(str(key))} = {_toml_display_value(value)}")
+    if path:
+        lines.append("")
+    for key, value in subtables:
+        lines.extend(_render_masked_toml_table(value, [*path, key]))
+    return lines
+
+
+def _mask_toml_config_text(text: str) -> str:
+    """Parse TOML, mask structured args/env values, then render a display copy."""
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        try:
+            import tomli as tomllib
+        except ImportError:
+            return REDACTED
+    try:
+        parsed = tomllib.loads(text)
+    except Exception:
+        return REDACTED
+    masked = _mask_structured_config_entries(parsed)
+    masked, _ = redact_data(masked)
+    try:
+        return "\n".join(_render_masked_toml_table(masked, [])) + "\n"
+    except Exception:
+        return REDACTED
+
+
 def sanitize_mcp_display(value: Any) -> Any:
     """Return a secret-free copy of MCP config/report data for display only."""
     if isinstance(value, str):
         return _sanitize_diagnostic_text(value)
-    redacted, _ = redact_data(value)
+    masked_toml: dict[str, str] = {}
 
-    def walk(node: Any) -> None:
+    def replace_toml_configs(node: Any) -> Any:
+        if isinstance(node, dict):
+            is_toml = (
+                isinstance(node.get("config"), str)
+                and str(node.get("path", "")).lower().endswith(".toml")
+            )
+            replaced: dict[Any, Any] = {}
+            for key, item in node.items():
+                if key == "config" and is_toml:
+                    token = f"__LCA_TOML_DISPLAY_{len(masked_toml)}__"
+                    masked_toml[token] = _mask_toml_config_text(item)
+                    replaced[key] = token
+                else:
+                    replaced[key] = replace_toml_configs(item)
+            return replaced
+        if isinstance(node, list):
+            return [replace_toml_configs(item) for item in node]
+        return node
+
+    redacted, _ = redact_data(replace_toml_configs(value))
+
+    def restore(node: Any) -> None:
         if isinstance(node, dict):
             for key, item in list(node.items()):
-                if key in ("args", "command") and isinstance(item, list):
+                if isinstance(item, str) and item in masked_toml:
+                    node[key] = masked_toml[item]
+                elif key in ("args", "command") and isinstance(item, list):
                     node[key] = mask_sensitive_args(item)
                 elif isinstance(item, str):
                     node[key] = _mask_flag_values_in_text(item)
                 else:
-                    walk(item)
+                    restore(item)
         elif isinstance(node, list):
             for index, item in enumerate(node):
                 if isinstance(item, str):
                     node[index] = _mask_flag_values_in_text(item)
                 else:
-                    walk(item)
+                    restore(item)
 
-    walk(redacted)
+    restore(redacted)
     return redacted
 
 

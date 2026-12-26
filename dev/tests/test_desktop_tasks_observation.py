@@ -145,9 +145,13 @@ def test_task_queue_reports_stage_backend_slot_and_cancel_scope(tmp_path):
     assert ran == [first_id]  # queue-cancelled task never occupied the slot
 
 
-def test_cancel_running_holds_slot_until_model_call_finishes(tmp_path):
+def test_cancel_running_holds_slot_until_model_call_finishes(tmp_path, monkeypatch):
+    import local_coding_agent.desktop.server._server as server_module
     from local_coding_agent.controller import Controller
 
+    # Shrink only the poll interval so pytest crosses several timeout boundaries
+    # while the real Controller's model call is still blocked.
+    monkeypatch.setattr(server_module, "_TASK_COMPLETION_WAIT_SECONDS", 0.05)
     entered, release, finished, second_entered = (
         threading.Event(),
         threading.Event(),
@@ -181,34 +185,42 @@ def test_cancel_running_holds_slot_until_model_call_finishes(tmp_path):
                 }
             }
 
-    with DesktopServer(workspace=tmp_path) as server:
-        server.controller_factory = lambda profile, ws, cancel_event=None: Controller(
-            _Model(), ws, cancel_event=cancel_event
-        )
-        first_id = _post_json(
-            server, "/api/tasks", {"goal": "one", "files": ["a.py"]}
-        )["task"]["id"]
-        assert entered.wait(timeout=4)
-        second_id = _post_json(
-            server, "/api/tasks", {"goal": "two", "files": ["a.py"]}
-        )["task"]["id"]
-        cancelled = _post_json(server, "/api/tasks/cancel", {"id": first_id})
-        assert cancelled["status"] == "cancelling" and cancelled["slot_held"] is True
-        # The abandoned model call still owns the slot: the next task must not enter chat.
-        assert not second_entered.wait(timeout=0.8)
-        current = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}
-        assert current[first_id]["status"] == "running"
-        assert current[first_id]["stage"] == "cancelling" and current[first_id]["slot"] == "held"
-        assert current[second_id]["status"] == "queued"
-        assert _get_json(server, "/api/tasks")["queue"]["slot"] == "held"
-        assert len(calls) == 1
+    try:
+        with DesktopServer(workspace=tmp_path) as server:
+            server.controller_factory = lambda profile, ws, cancel_event=None: Controller(
+                _Model(), ws, cancel_event=cancel_event
+            )
+            first_id = _post_json(
+                server, "/api/tasks", {"goal": "one", "files": ["a.py"]}
+            )["task"]["id"]
+            assert entered.wait(timeout=4)
+            second_id = _post_json(
+                server, "/api/tasks", {"goal": "two", "files": ["a.py"]}
+            )["task"]["id"]
+            cancelled = _post_json(server, "/api/tasks/cancel", {"id": first_id})
+            assert cancelled["status"] == "cancelling" and cancelled["slot_held"] is True
+            # The abandoned model call still owns the slot: the next task must not enter chat.
+            # Observe across at least two wait-interval expiries without releasing the model.
+            deadline = time.monotonic() + 0.24
+            while time.monotonic() < deadline:
+                assert not second_entered.is_set()
+                assert not finished.is_set()
+                current = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}
+                assert current[first_id]["status"] == "running"
+                assert current[first_id]["stage"] == "cancelling" and current[first_id]["slot"] == "held"
+                assert current[second_id]["status"] == "queued"
+                assert _get_json(server, "/api/tasks")["queue"]["slot"] == "held"
+                assert len(calls) == 1
+                time.sleep(0.02)
+            release.set()
+            done_first = _wait_for_task(server, first_id, {"cancelled"}, timeout=8)
+            assert done_first["stage"] == "cancelled_running" and done_first["slot"] == "released"
+            done_second = _wait_for_task(server, second_id, {"accepted"}, timeout=8)
+            assert done_second["status"] == "accepted"
+            assert order == ["first_entered", "first_finished", "second_entered"]
+            assert len(calls) == 2
+    finally:
         release.set()
-        done_first = _wait_for_task(server, first_id, {"cancelled"}, timeout=8)
-        assert done_first["stage"] == "cancelled_running" and done_first["slot"] == "released"
-        done_second = _wait_for_task(server, second_id, {"accepted"}, timeout=8)
-        assert done_second["status"] == "accepted"
-        assert order == ["first_entered", "first_finished", "second_entered"]
-        assert len(calls) == 2
 
 
 def test_cancel_queued_task_never_enters_chat_under_real_controller(tmp_path):
@@ -316,7 +328,236 @@ def test_task_persistence_failures_are_reported_and_preserve_existing_queue(tmp_
             server, "/api/tasks", {"goal": "cannot store", "files": ["a.py"], "checks": [marker_check]}
         )
         assert rejected["status"] == "failed"
-        assert server.get_task(rejected.get("task", {}).get("id", "")) is None
+        with pytest.raises(PersistenceError):
+            server.get_task(rejected.get("task", {}).get("id", ""))
+
+
+def test_task_store_read_parse_and_shape_failures_are_explicit_and_preserve_bytes(
+    tmp_path, monkeypatch
+):
+    with DesktopServer(workspace=tmp_path) as server:
+        server._task_stop.set()
+        if server._task_thread is not None:
+            server._task_thread.join(timeout=2.0)
+            server._task_thread = None
+        server.save_task({
+            "id": "existing",
+            "goal": "old",
+            "files": ["a.py"],
+            "checks": [PASS_CHECK],
+            "profile": "qwen2.5-coder",
+            "status": "accepted",
+            "created_at": time.time(),
+            "patch": "",
+            "checks_results": [],
+        })
+        original = server.tasks_file.read_bytes()
+        real_read = Path.read_text
+
+        def fail_read(self, *args, **kwargs):
+            if self == server.tasks_file:
+                raise PermissionError("synthetic read failure")
+            return real_read(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(Path, "read_text", fail_read)
+            listed = _get_json(server, "/api/tasks")
+            assert listed.get("status") == "failed"
+            assert "error" in listed and "read" in listed["error"].lower()
+            submitted = _post_json(
+                server, "/api/tasks", {"goal": "another", "files": ["a.py"], "checks": [PASS_CHECK]}
+            )
+            assert submitted["status"] == "failed" and "persist" in submitted["error"].lower()
+            retried = _post_json(server, "/api/tasks/retry", {"id": "existing"})
+            assert retried["status"] == "failed" and "task queue" in retried["error"].lower()
+            cancelled = _post_json(server, "/api/tasks/cancel", {"id": "existing"})
+            assert cancelled["status"] == "failed" and "read" in cancelled["error"].lower()
+            with pytest.raises(PersistenceError):
+                server.load_tasks()
+            with pytest.raises(PersistenceError):
+                server.update_task("existing", status="failed")
+            applied = _post_json(
+                server,
+                "/api/apply",
+                {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": "existing", "version": "v"},
+            )
+            assert applied["status"] == "rejected" and "task_store" in applied["error_kind"]
+            assert server.tasks_file.read_bytes() == original
+
+        assert [t["id"] for t in server.load_tasks()] == ["existing"]
+        added = _post_json(
+            server, "/api/tasks", {"goal": "after recovery", "files": ["a.py"], "checks": [PASS_CHECK]}
+        )
+        assert added["status"] == "queued"
+        stored = json.loads(server.tasks_file.read_text(encoding="utf-8"))
+        assert [t["id"] for t in stored] == [added["task"]["id"], "existing"]
+
+        for broken in (b"[{", b'{"not": "list"}', b"[1, 2]", b'[{"id": "x"}, 3]', b"\xff\xfe"):
+            server.tasks_file.write_bytes(broken)
+            listed = _get_json(server, "/api/tasks")
+            assert listed.get("status") == "failed", broken
+            assert listed.get("error"), broken
+            rejected = _post_json(
+                server, "/api/tasks", {"goal": "cannot store", "files": ["a.py"], "checks": [PASS_CHECK]}
+            )
+            assert rejected["status"] == "failed", broken
+            cancelled = _post_json(server, "/api/tasks/cancel", {"id": "existing"})
+            assert cancelled["status"] == "failed" and cancelled.get("error"), broken
+            retried = _post_json(server, "/api/tasks/retry", {"id": "existing"})
+            assert retried["status"] == "failed" and retried.get("error"), broken
+            assert server.tasks_file.read_bytes() == broken, broken
+        server.tasks_file.write_bytes(original)
+        assert [t["id"] for t in server.load_tasks()] == ["existing"]
+
+
+def test_task_store_missing_file_is_empty_and_first_write_creates_queue(tmp_path):
+    workspace = tmp_path / "fresh"
+    workspace.mkdir()
+    with DesktopServer(workspace=workspace) as server:
+        server._task_stop.set()
+        if server._task_thread is not None:
+            server._task_thread.join(timeout=2.0)
+            server._task_thread = None
+        assert not server.tasks_file.exists()
+        assert server.load_tasks() == []
+        submitted = _post_json(
+            server, "/api/tasks", {"goal": "first", "files": ["a.py"], "checks": [PASS_CHECK]}
+        )
+        assert submitted["status"] == "queued"
+        stored = json.loads(server.tasks_file.read_text(encoding="utf-8"))
+        assert [t["id"] for t in stored] == [submitted["task"]["id"]]
+
+
+def test_task_worker_survives_read_failure_and_resumes_after_recovery(tmp_path, monkeypatch):
+    class _AcceptedController:
+        def run(self, task):
+            return {"status": "accepted", "summary": "done", "patch": "", "checks": []}
+
+    real_read = Path.read_text
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        server.save_task({
+            "id": "existing",
+            "goal": "old",
+            "files": ["a.py"],
+            "checks": [PASS_CHECK],
+            "profile": "qwen2.5-coder",
+            "status": "accepted",
+            "created_at": time.time(),
+            "patch": "",
+            "checks_results": [],
+        })
+        original = server.tasks_file.read_bytes()
+
+        def fail_read(self, *args, **kwargs):
+            if self == server.tasks_file:
+                raise PermissionError("synthetic read failure")
+            return real_read(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(Path, "read_text", fail_read)
+            time.sleep(0.45)  # at least one worker poll while the queue is unreadable
+            assert server._task_thread is not None and server._task_thread.is_alive()
+            assert server.tasks_file.read_bytes() == original
+        submitted = _post_json(
+            server, "/api/tasks", {"goal": "recovered", "files": ["a.py"], "checks": [PASS_CHECK]}
+        )
+        assert submitted["status"] == "queued"
+        done = _wait_for_task(server, submitted["task"]["id"], {"accepted"}, timeout=8)
+        assert done["status"] == "accepted"
+        ids = [t["id"] for t in _get_json(server, "/api/tasks")["tasks"]]
+        assert ids[0] == submitted["task"]["id"] and "existing" in ids
+
+
+@pytest.mark.parametrize("raw", [b"[{", b'{"not": "list"}', b"[1, 2]", b'[{"id": "x"}, 3]'])
+def test_service_mirror_does_not_replace_unreadable_task_queue(tmp_path, raw):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+    from local_coding_agent.task import TaskEnvelope
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    tasks_file = workspace / ".local_agent_tasks.json"
+    tasks_file.write_bytes(raw)
+
+    class _Model:
+        def chat(self, messages, *, tools=None):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "status": "candidate",
+                        "summary": "update",
+                        "patch": (
+                            "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+                            "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+                        ),
+                        "checks": [],
+                        "risks": [],
+                    }),
+                }
+            }
+
+    service = DelegationService({"fixture": workspace}, model_factory=lambda profile: _Model())
+    result = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="mirror",
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(id="mirror", goal="update", files=("value.py",)),
+        ),
+    )
+    assert result["status"] == "accepted", result
+    assert tasks_file.read_bytes() == raw
+
+
+def test_service_mirror_does_not_overwrite_queue_on_read_permission_error(tmp_path, monkeypatch):
+    from local_coding_agent.service import DelegationRequest, DelegationService
+    from local_coding_agent.task import TaskEnvelope
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
+    tasks_file = workspace / ".local_agent_tasks.json"
+    original = b'[{"id": "existing", "status": "accepted", "files": ["value.py"]}]'
+    tasks_file.write_bytes(original)
+
+    class _Model:
+        def chat(self, messages, *, tools=None):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "status": "candidate",
+                        "summary": "update",
+                        "patch": "",
+                        "checks": [],
+                        "risks": [],
+                    }),
+                }
+            }
+
+    real_read = Path.read_text
+
+    def fail_read(self, *args, **kwargs):
+        if self == tasks_file:
+            raise PermissionError("synthetic read failure")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_read)
+    service = DelegationService({"fixture": workspace}, model_factory=lambda profile: _Model())
+    result = service.delegate(
+        "caller",
+        DelegationRequest(
+            request_id="mirror",
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(id="mirror", goal="update", files=("value.py",)),
+        ),
+    )
+    assert result["status"] == "accepted", result
+    assert tasks_file.read_bytes() == original
 
 
 def test_task_retry_refuses_goal_masked_by_desktop_storage(tmp_path):
@@ -415,7 +656,7 @@ def test_task_snapshot_for_sensitive_filename_survives_storage_redaction(tmp_pat
         applied = _post_json(
             server,
             "/api/apply",
-            {"patch": patch, "files": ["secret.py"], "checks": [PASS_CHECK], "task_id": task_id},
+            {"patch": patch, "files": ["secret.py"], "checks": [PASS_CHECK], "task_id": task_id, "version": record["version"]},
         )
         assert applied["status"] == "applied"
         assert (tmp_path / "secret.py").read_text(encoding="utf-8") == "VALUE = 2\n"
@@ -456,7 +697,7 @@ def test_task_list_marks_accepted_patch_awaiting_verification_and_keeps_outcome(
         applied = _post_json(
             server,
             "/api/apply",
-            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id},
+            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id, "version": record["version"]},
         )
         assert applied["status"] == "applied" and applied["outcome"] == "applied"
         after_apply = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
@@ -479,7 +720,7 @@ def test_task_list_marks_accepted_patch_awaiting_verification_and_keeps_outcome(
         rejected = _post_json(
             server,
             "/api/apply",
-            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id},
+            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id, "version": record["version"]},
         )
         assert rejected["status"] == "rejected" and rejected["error_kind"] == "stale_workspace"
         assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 99\n"
@@ -499,12 +740,11 @@ def test_apply_with_ghost_task_id_does_not_mark_previous_task_rolled_back(tmp_pa
         task_id = _post_json(
             server, "/api/tasks", {"goal": "task A", "files": ["a.py"], "checks": [PASS_CHECK]}
         )["task"]["id"]
-        _wait_for_task(server, task_id, {"accepted"})
-
+        accepted = _wait_for_task(server, task_id, {"accepted"})
         applied_a = _post_json(
             server,
             "/api/apply",
-            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id},
+            {"patch": DIFF, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": task_id, "version": accepted["version"]},
         )
         assert applied_a["status"] == "applied"
         before = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
@@ -513,7 +753,7 @@ def test_apply_with_ghost_task_id_does_not_mark_previous_task_rolled_back(tmp_pa
         ghost = _post_json(
             server,
             "/api/apply",
-            {"patch": DIFF_B, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": "task-ghost"},
+            {"patch": DIFF_B, "files": ["a.py"], "checks": [PASS_CHECK], "task_id": "task-ghost", "version": "ghost"},
         )
         assert ghost["status"] == "rejected" and ghost["error_kind"] == "unknown_task"
         assert "Unknown task id" in ghost["error"]
@@ -554,7 +794,7 @@ def test_apply_with_running_task_id_does_not_record_outcome(tmp_path):
         applied = _post_json(
             server,
             "/api/apply",
-            {"patch": DIFF, "files": ["a.py"], "checks": [marker_check], "task_id": task_id},
+            {"patch": DIFF, "files": ["a.py"], "checks": [marker_check], "task_id": task_id, "version": "some"},
         )
         assert applied["status"] == "rejected" and applied["error_kind"] == "task_not_ready"
         assert "still running" in applied["error"]
@@ -598,12 +838,13 @@ def test_task_apply_rejects_substituted_inputs_policy_and_out_of_hunk_changes(tm
             "/api/tasks",
             {"goal": "change x", "files": ["a.py"], "checks": [marker_check]},
         )["task"]["id"]
-        _wait_for_task(server, task_id, {"accepted"})
+        accepted = _wait_for_task(server, task_id, {"accepted"})
         base_body = {
             "patch": patch,
             "files": ["a.py"],
             "checks": [marker_check],
             "task_id": task_id,
+            "version": accepted["version"],
         }
         cases = [
             ("files", {**base_body, "files": ["a.py", "other.py"]}, "task_version_mismatch"),
@@ -642,6 +883,126 @@ def test_task_apply_rejects_substituted_inputs_policy_and_out_of_hunk_changes(tm
         assert direct["status"] == "applied"
         assert (tmp_path / "a.py").read_text(encoding="utf-8").startswith("x = 2\n")
         assert (tmp_path / marker).exists()
+
+
+def test_apply_with_task_id_requires_current_card_version_and_restart_keeps_it(tmp_path):
+    _git_repo(tmp_path)
+    target = tmp_path / "a.py"
+    marker = "check.marker"
+    marker_check = (
+        f'"{sys.executable}" -c "from pathlib import Path; Path(\'{marker}\').write_text(\'1\')"'
+    )
+
+    class _AcceptedController:
+        def run(self, task):
+            return {"status": "accepted", "summary": "done", "patch": DIFF, "checks": []}
+
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        task_id = _post_json(
+            server, "/api/tasks", {"goal": "apply me", "files": ["a.py"], "checks": [marker_check]}
+        )["task"]["id"]
+        accepted = _wait_for_task(server, task_id, {"accepted"})
+        assert {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]["version"] == accepted["version"]
+    first_version = accepted.get("version")
+    assert isinstance(first_version, str) and first_version.strip()
+
+    with DesktopServer(workspace=tmp_path) as server:
+        card = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+        assert card["version"] == first_version
+        base_body = {
+            "patch": DIFF,
+            "files": ["a.py"],
+            "checks": [marker_check],
+            "task_id": task_id,
+        }
+        before = target.read_bytes()
+        invalid_versions = [None, "", "   ", "stale-version"]
+        for version in invalid_versions:
+            body = {**base_body, "version": version}
+            rejected = _post_json(server, "/api/apply", body)
+            assert rejected["status"] == "rejected", version
+            assert rejected["error_kind"] == "task_version_mismatch", (version, rejected)
+            assert target.read_bytes() == before and not (tmp_path / marker).exists()
+            current = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+            assert not current.get("outcome") and server.last_applied_task_id is None
+        missing = _post_json(server, "/api/apply", base_body)
+        assert missing["status"] == "rejected"
+        assert missing["error_kind"] == "task_version_mismatch"
+        assert target.read_bytes() == before and not (tmp_path / marker).exists()
+
+        applied = _post_json(server, "/api/apply", {**base_body, "version": first_version})
+        assert applied["status"] == "applied"
+        assert target.read_text(encoding="utf-8") == "x = 2\n"
+        assert (tmp_path / marker).exists()
+        recorded = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+        assert recorded["outcome"] == "applied" and recorded["version"] == first_version
+
+        rolled_response = _post_json(server, "/api/rollback", {})
+        assert rolled_response["status"] == "rolled_back"
+        assert target.read_text(encoding="utf-8") == "x = 1\n"
+        rolled = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+        assert rolled["outcome"] == "rolled_back" and rolled["version"] == first_version
+
+
+def test_apply_replacement_during_apply_does_not_mark_new_card_and_keeps_rollback(
+    tmp_path, monkeypatch
+):
+    import local_coding_agent.desktop.server._handlers as handler_module
+
+    _git_repo(tmp_path)
+    target = tmp_path / "a.py"
+
+    class _AcceptedController:
+        def run(self, task):
+            return {"status": "accepted", "summary": "done", "patch": DIFF, "checks": []}
+
+    real_mediated_apply = handler_module.mediated_apply
+    with DesktopServer(workspace=tmp_path) as server:
+        server.controller_factory = lambda *a, **k: _AcceptedController()
+        task_id = _post_json(
+            server, "/api/tasks", {"goal": "apply me", "files": ["a.py"], "checks": [PASS_CHECK]}
+        )["task"]["id"]
+        card = _wait_for_task(server, task_id, {"accepted"})
+        old_version = card["version"]
+
+        def replace_card_after_write(workspace, patch_str, task, **kwargs):
+            result = real_mediated_apply(workspace, patch_str, task, **kwargs)
+            with server.task_queue_lock:
+                replacement = dict(server.get_task(task_id))
+                replacement["version"] = "replacement-version"
+                replacement.pop("outcome", None)
+                server.save_task(replacement)
+            return result
+
+        monkeypatch.setattr(handler_module, "mediated_apply", replace_card_after_write)
+        response = _post_json(
+            server,
+            "/api/apply",
+            {
+                "patch": DIFF,
+                "files": ["a.py"],
+                "checks": [PASS_CHECK],
+                "task_id": task_id,
+                "version": old_version,
+            },
+        )
+        assert response["status"] == "applied", response
+        assert response["outcome"] == "applied" and response["workspace_state"] == "original"
+        assert response.get("task_update_error")
+        assert target.read_text(encoding="utf-8") == "x = 2\n"
+        replacement = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+        assert replacement["version"] == "replacement-version"
+        assert not replacement.get("outcome")
+        assert server.last_applied_task_id is None
+
+        rolled = _post_json(server, "/api/rollback", {})
+        assert rolled["status"] == "rolled_back" and rolled["outcome"] == "rolled_back"
+        assert target.read_text(encoding="utf-8") == "x = 1\n"
+        after_rollback = {t["id"]: t for t in _get_json(server, "/api/tasks")["tasks"]}[task_id]
+        assert after_rollback["version"] == "replacement-version"
+        assert not after_rollback.get("outcome")
+        assert after_rollback.get("workspace_state") != "original"
 
 
 def test_task_retry_reuses_checks_and_preserves_previous_diagnosis(tmp_path):
@@ -926,6 +1287,8 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
       addEventListener: () => {{}},
     }};
     const setInterval = () => {{}};
+    let applyReply = null;
+    let rollbackReply = null;
     const fetchCalls = [];
     const fetch = async (url, options = {{}}) => {{
       fetchCalls.push({{ url: String(url), body: options.body ? JSON.parse(options.body) : null }});
@@ -933,7 +1296,8 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
       if (path === '/api/sessions') return {{ ok: true, json: async () => ({{ sessions: [] }}) }};
       if (path === '/api/tasks/retry') return {{ ok: true, json: async () => ({{ status: 'queued', task: {{ id: 'task-new' }} }}) }};
       if (path === '/api/tasks') return {{ ok: true, json: async () => ({{ tasks: [], queue: {{ running: null, queued: [], slot: 'free' }} }}) }};
-      if (path === '/api/rollback') return {{ ok: true, json: async () => ({{ status: 'rolled_back', restored: [], outcome: 'rolled_back', workspace_state: 'original' }}) }};
+      if (path === '/api/apply') return {{ ok: true, json: async () => (applyReply || {{ ok: true, checks: [] }}) }};
+      if (path === '/api/rollback') return {{ ok: true, json: async () => (rollbackReply || {{ status: 'rolled_back', restored: [], outcome: 'rolled_back', workspace_state: 'original' }}) }};
       return {{ ok: true, json: async () => ({{ ok: true, checks: [] }}) }};
     }};
 
@@ -991,6 +1355,56 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
       const redactedToast = elements.toastText.textContent;
       const guardedApplies = fetchCalls.filter(c => c.url === '/api/apply').length;
 
+      const versionCard = {{
+        id: 'task-ver', goal: 'versioned apply', files: ['a.py'], checks: ['python -c pass'],
+        profile: 'qwen2.5-coder', status: 'accepted', version: 'v1-seen',
+        patch: '--- a/a.py\\n+++ b/a.py\\n@@ -1 +1 @@\\n-x\\n+y\\n',
+      }};
+      TASKS = [versionCard];
+      let refreshedDuringDialog = false;
+      askDialog = async () => {{
+        TASKS = [{{ ...versionCard, version: 'v2-new', patch: '--- a/a.py\\n+++ b/a.py\\n@@ -1 +1 @@\\n-x\\n+z\\n' }}];
+        refreshedDuringDialog = true;
+        return true;
+      }};
+      await applyQueuedTask('task-ver');
+      const versionApply = fetchCalls.filter(c => c.url === '/api/apply').pop();
+      const noVersionCard = {{ ...versionCard, id: 'task-no-ver', version: '' }};
+      TASKS = [noVersionCard];
+      renderTaskQueue();
+      const noVersionHtml = elements.taskQueueList.innerHTML;
+      const appliesBeforeNoVersion = fetchCalls.filter(c => c.url === '/api/apply').length;
+      await applyQueuedTask('task-no-ver');
+      const noVersionToast = elements.toastText.textContent;
+      const appliesAfterNoVersion = fetchCalls.filter(c => c.url === '/api/apply').length;
+
+      applyReply = {{
+        status: 'applied', outcome: 'applied', workspace_state: 'original',
+        task_update_error: 'Task task-replaced changed while apply was running; outcome not recorded',
+      }};
+      const replacedTask = {{
+        id: 'task-replaced', goal: 'replaced card', files: ['a.py'], checks: ['python -c pass'],
+        profile: 'qwen2.5-coder', status: 'accepted', version: 'v-replacement',
+        patch: '--- a/a.py\\n+++ b/a.py\\n@@ -1 +1 @@\\n-x\\n+y\\n',
+      }};
+      TASKS = [replacedTask];
+      askDialog = async () => true;
+      await applyQueuedTask('task-replaced');
+      const replacedApplyToast = elements.toastText.textContent;
+      const replacedApplyOutcome = replacedTask.outcome || '';
+      const replacedApplyWorkspace = replacedTask.workspace_state || '';
+      rollbackReply = {{
+        status: 'rolled_back', restored: ['a.py'], session_id: null, outcome: 'rolled_back',
+        workspace_state: 'original',
+      }};
+      await rollbackQueuedTask();
+      const replacedRollbackToast = elements.toastText.textContent;
+      const replacedRollbackOutcome = replacedTask.outcome || '';
+      const replacedRollbackWorkspace = replacedTask.workspace_state || '';
+      applyReply = null;
+      rollbackReply = null;
+      askDialog = async () => true;
+
       const retryTask = {{
         id: 'task-prev', goal: 'fix a.py', files: ['a.py'], checks: ['python -c pass'],
         profile: 'qwen2.5-coder', status: 'failed', error: 'boom',
@@ -1042,6 +1456,10 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
 
       console.log(JSON.stringify({{
         listHtml, form, retryCall, reset, emptyRollback, maskedToast, redactedToast, guardedApplies,
+        versionApply, refreshedDuringDialog, noVersionHtml, noVersionToast,
+        appliesBeforeNoVersion, appliesAfterNoVersion,
+        replacedApplyToast, replacedApplyOutcome, replacedApplyWorkspace,
+        replacedRollbackToast, replacedRollbackOutcome, replacedRollbackWorkspace,
         observation: taskObservationText(acceptedTask),
         previous: previousAttemptHtml({{ previous_attempt: {{ id: 'task-prev', status: 'failed', error: 'boom', profile: 'qwen2.5-coder', checks_results: [{{ command: 'pytest', passed: false, exit_code: 1 }}] }} }}),
       }}));
@@ -1069,6 +1487,22 @@ def test_delegated_task_ui_exposes_observations_retry_form_and_diagnosis():
     assert out["guardedApplies"] == 0
     assert "patch is masked" in out["maskedToast"].lower()
     assert "checks are redacted" in out["redactedToast"].lower()
+    assert out["refreshedDuringDialog"] is True
+    assert out["versionApply"]["body"]["task_id"] == "task-ver"
+    assert out["versionApply"]["body"]["version"] == "v1-seen"
+    assert out["versionApply"]["body"]["patch"] == (
+        "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+    )
+    assert out["appliesAfterNoVersion"] == out["appliesBeforeNoVersion"]
+    assert "proposal version is unavailable" in out["noVersionHtml"].lower()
+    assert "proposal version is unavailable" in out["noVersionToast"].lower()
+    assert out["replacedApplyOutcome"] == "" and out["replacedApplyWorkspace"] == ""
+    assert "not updated" in out["replacedApplyToast"].lower()
+    assert "verified" not in out["replacedApplyToast"].lower()
+    assert out["replacedRollbackOutcome"] == "" and out["replacedRollbackWorkspace"] == ""
+    assert "restored 1 file" in out["replacedRollbackToast"].lower()
+    assert "not updated" in out["replacedRollbackToast"].lower()
+    assert "verified" not in out["replacedRollbackToast"].lower()
     tags = re.findall(r"<[^>]+>", html_list)
     assert not any(re.search(r"""\son(?:click|mouseover|onerror)\s*=\s*["']""", tag) for tag in tags)
     expected_attr = xss_id.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;")

@@ -148,6 +148,7 @@ DESKTOP_CLIENT_JS = r"""
     let serverEndpoints = { ollama: '', llama_server: '' };
     let rollbackAvailable = false;
     let lastAppliedId = null;  // session or task whose patch this page applied last; the server rolls back only that one
+    let lastApplyTaskUnbound = false;  // last queue apply returned task_update_error (card was not updated)
 
     function setEvidenceState(id, state) {
       const el = document.getElementById(id);
@@ -1488,6 +1489,7 @@ DESKTOP_CLIENT_JS = r"""
         if (data.status === 'applied') {
           rollbackAvailable = true;
           lastAppliedId = activeSession.id;
+          lastApplyTaskUnbound = false;
           activeSession.status = 'Verified';
           activeSession.evidence_verified = true;
           activeSession.applied = true;
@@ -1559,6 +1561,7 @@ DESKTOP_CLIENT_JS = r"""
         if (data.status === 'rolled_back') {
           rollbackAvailable = false;
           lastAppliedId = null;
+          lastApplyTaskUnbound = false;
           const restored = (data.restored || []).length;
           // Mark only the session the server rolled back, and only when files were actually restored.
           const target = restored ? SESSIONS.find(s => s.id === data.session_id) : null;
@@ -2439,6 +2442,11 @@ DESKTOP_CLIENT_JS = r"""
         const res = await fetch('/api/tasks');
         if (!res.ok) return;
         const payload = await res.json();
+        if (payload.status === 'failed') {
+          const summary = document.getElementById('taskQueueSummary');
+          if (summary) summary.textContent = `Task queue unavailable: ${payload.error || 'storage error'}`;
+          return;
+        }
         TASKS = payload.tasks || [];
         TASK_QUEUE = payload.queue || null;
         renderTaskQueue();
@@ -2487,7 +2495,9 @@ DESKTOP_CLIENT_JS = r"""
         const maskedReason = t.patch_masked
           ? 'Patch is masked in storage; the exact original is unavailable. Re-submit the raw task to apply.'
           : (t.checks_redacted ? 'Checks are redacted; masked commands cannot be executed. Re-submit the raw task.' : '');
-        const applyDisabled = Boolean(maskedReason) || (t.id === lastAppliedId && rollbackAvailable);
+        const versionReady = typeof t.version === 'string' && t.version.trim().length > 0;
+        const applyReason = maskedReason || (versionReady ? '' : 'Proposal version is unavailable; re-submit the task to confirm and apply.');
+        const applyDisabled = Boolean(applyReason) || (t.id === lastAppliedId && rollbackAvailable);
         return `
         <div class="task task--${escapeAttr(t.status)}${isCurrent ? ' galley-entry-current is-current' : ''}"
              data-task-select="${taskId}"
@@ -2503,9 +2513,9 @@ DESKTOP_CLIENT_JS = r"""
           ${previousAttemptHtml(t)}
           ${t.summary ? `<div class="task-summary">${escapeHtml(t.summary)}</div>` : ''}
           ${Array.isArray(t.checks_results) && t.checks_results.length ? `<div class="task-meta">Evidence: ${escapeHtml(taskEvidenceText(t))}</div>` : ''}
-          ${maskedReason ? `<div class="task-error" data-task-masked-reason>${escapeHtml(maskedReason)}</div>` : ''}
+          ${maskedReason || !versionReady ? `<div class="task-error" data-task-masked-reason>${escapeHtml(applyReason)}</div>` : ''}
           ${errorText && errorText !== t.summary ? `<div class="task-error">${escapeHtml(errorText)}</div>` : ''}
-          <div class="task-actions">${(t.status === 'queued' || t.status === 'running') ? `<button type="button" data-task-action="cancel" data-task-id="${taskId}" class="btn" ${isCancelling ? 'disabled' : ''}>${cancelLabel}</button>` : ''}${terminal ? `<button type="button" data-task-action="retry" data-task-id="${taskId}" class="btn" aria-label="${escapeAttr(`Retry task ${t.id}`)}">Retry</button>` : ''}${(t.status === 'accepted' && t.patch && t.patch.trim()) ? `<button type="button" data-task-action="rollback" class="btn" ${t.id === lastAppliedId && rollbackAvailable ? '' : 'disabled'}>Rollback</button><button type="button" data-task-action="apply" data-task-id="${taskId}" class="btn btn--pass" ${applyDisabled ? 'disabled' : ''} title="${escapeAttr(maskedReason)}">Apply</button>` : ''}</div>
+          <div class="task-actions">${(t.status === 'queued' || t.status === 'running') ? `<button type="button" data-task-action="cancel" data-task-id="${taskId}" class="btn" ${isCancelling ? 'disabled' : ''}>${cancelLabel}</button>` : ''}${terminal ? `<button type="button" data-task-action="retry" data-task-id="${taskId}" class="btn" aria-label="${escapeAttr(`Retry task ${t.id}`)}">Retry</button>` : ''}${(t.status === 'accepted' && t.patch && t.patch.trim()) ? `<button type="button" data-task-action="rollback" class="btn" ${t.id === lastAppliedId && rollbackAvailable ? '' : 'disabled'}>Rollback</button><button type="button" data-task-action="apply" data-task-id="${taskId}" class="btn btn--pass" ${applyDisabled ? 'disabled' : ''} title="${escapeAttr(applyReason)}">Apply</button>` : ''}</div>
         </div>
       `}).join('');
       // Rebuild only when the markup changed: polling replacing the list under a pointer press swallows the click.
@@ -2621,6 +2631,11 @@ DESKTOP_CLIENT_JS = r"""
           : 'Apply unavailable: checks are redacted; re-submit the raw task', 'warn');
         return;
       }
+      const cardVersion = typeof t.version === 'string' ? t.version.trim() : '';
+      if (!cardVersion) {
+        showToast('Apply unavailable: proposal version is unavailable; re-submit the task', 'warn');
+        return;
+      }
       const ok = await askDialog({ title: 'Apply proposal', body: `Apply the patch from ${id} to the workspace? Targeted checks will re-run.`, confirmLabel: 'Apply' });
       if (!ok) return;
       const checks = await resolveCheckCommands(checkCommands(t.checks));
@@ -2637,6 +2652,7 @@ DESKTOP_CLIENT_JS = r"""
             files: t.files || [],
             checks: checks,
             task_id: id,
+            version: cardVersion,
             allow_test_edits: Boolean(t.allow_test_edits),
             test_files: Array.isArray(t.test_files_policy) ? t.test_files_policy : []
           })
@@ -2645,6 +2661,15 @@ DESKTOP_CLIENT_JS = r"""
         if (data.status === 'applied') {
           rollbackAvailable = true;
           lastAppliedId = id;
+          lastApplyTaskUnbound = Boolean(data.task_update_error);
+          if (data.task_update_error) {
+            // The file write happened, but the card was replaced or could not be
+            // updated; keep rollback available and report the actual state.
+            renderedTaskQueueHtml = null;
+            refreshApplyControls();
+            showToast(`Patch applied, but task card was not updated: ${String(data.task_update_error).slice(0, 140)}`, 'warn');
+            return;
+          }
           t.outcome = data.outcome || 'applied';
           t.workspace_state = data.workspace_state || t.workspace_state || '';
           t.test_edits = data.test_edits === true;
@@ -2654,14 +2679,19 @@ DESKTOP_CLIENT_JS = r"""
           refreshApplyControls();
           showToast(`Patch ${t.outcome} and verified (${id})`, 'ok');
         } else {
-          if (data.outcome) t.outcome = data.outcome;
-          if (data.workspace_state) t.workspace_state = data.workspace_state;
-          if (data.test_edits !== undefined) t.test_edits = data.test_edits === true;
-          if (Array.isArray(data.test_files)) t.test_files = data.test_files;
-          if (Number(data.redacted_secrets) > 0) t.redacted_secrets = Number(data.redacted_secrets);
+          if (!data.task_update_error) {
+            if (data.outcome) t.outcome = data.outcome;
+            if (data.workspace_state) t.workspace_state = data.workspace_state;
+            if (data.test_edits !== undefined) t.test_edits = data.test_edits === true;
+            if (Array.isArray(data.test_files)) t.test_files = data.test_files;
+            if (Number(data.redacted_secrets) > 0) t.redacted_secrets = Number(data.redacted_secrets);
+          }
           renderedTaskQueueHtml = null;
           refreshApplyControls();
-          showToast(`Apply issue: ${(data.error || data.status || 'failed').toString().slice(0, 140)}`, 'err');
+          const detail = data.task_update_error
+            ? `task card was not updated: ${String(data.task_update_error).slice(0, 140)}`
+            : `${data.error || data.status || 'failed'}`.slice(0, 140);
+          showToast(`Apply issue: ${detail}`, 'err');
         }
       } catch (e) {
         showToast('Error sending apply request to server', 'err');
@@ -2676,14 +2706,20 @@ DESKTOP_CLIENT_JS = r"""
         const data = await res.json();
         if (data.status === 'rolled_back') {
           const restored = data.restored || [];
+          const taskCardUnbound = Boolean(data.task_update_error) || lastApplyTaskUnbound;
           const appliedTask = TASKS.find(x => x.id === lastAppliedId);
-          if (appliedTask && restored.length) {
+          if (appliedTask && restored.length && !taskCardUnbound) {
             appliedTask.outcome = data.outcome || 'rolled_back';
             appliedTask.workspace_state = data.workspace_state || 'original';
           }
           rollbackAvailable = false;
           lastAppliedId = null;
-          showToast(restored.length ? restoredText(restored) : 'Nothing to roll back', restored.length ? 'ok' : 'info');
+          lastApplyTaskUnbound = false;
+          const cardNote = data.task_update_error
+            ? ` Task card was not updated: ${String(data.task_update_error).slice(0, 140)}`
+            : (taskCardUnbound ? ' Task card was not updated because it changed during apply.' : '');
+          const message = restored.length ? restoredText(restored) + cardNote : 'Nothing to roll back';
+          showToast(message, restored.length ? (taskCardUnbound ? 'warn' : 'ok') : 'info');
           renderedTaskQueueHtml = null;
           refreshSelectedTask();
           refreshApplyControls();

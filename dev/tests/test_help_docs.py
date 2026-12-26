@@ -155,8 +155,8 @@ def _get(server, path, host=None):
         conn.close()
 
 
-def test_api_help_lists_documents_and_about():
-    with DesktopServer() as server:
+def test_api_help_lists_documents_and_about(tmp_path):
+    with DesktopServer(workspace=tmp_path) as server:
         status, body = _get(server, "/api/help")
         assert status == 200
         data = json.loads(body)
@@ -167,9 +167,9 @@ def test_api_help_lists_documents_and_about():
             assert "content" not in doc
 
 
-def test_api_help_serves_known_slug_and_picks_up_new_files(docs_root):
+def test_api_help_serves_known_slug_and_picks_up_new_files(docs_root, tmp_path):
     (docs_root / "alpha.md").write_text("# Alpha\n\nhello\n", encoding="utf-8")
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         status, body = _get(server, "/api/help/alpha")
         assert status == 200
         doc = json.loads(body)
@@ -181,10 +181,10 @@ def test_api_help_serves_known_slug_and_picks_up_new_files(docs_root):
         assert "gamma" in _slugs(json.loads(_get(server, "/api/help")[1]))
 
 
-def test_api_help_refuses_unknown_and_traversal_slugs(docs_root):
+def test_api_help_refuses_unknown_and_traversal_slugs(docs_root, tmp_path):
     (docs_root / "alpha.md").write_text("# Alpha\n", encoding="utf-8")
     (docs_root.parent / "secret.md").write_text("# Secret\n", encoding="utf-8")
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         for path in (
             "/api/help/missing",
             "/api/help/..%2Fsecret",
@@ -199,9 +199,9 @@ def test_api_help_refuses_unknown_and_traversal_slugs(docs_root):
             assert b"Secret" not in body, path
 
 
-def test_api_help_is_get_only_and_keeps_the_host_check(docs_root):
+def test_api_help_is_get_only_and_keeps_the_host_check(docs_root, tmp_path):
     (docs_root / "alpha.md").write_text("# Alpha\n", encoding="utf-8")
-    with DesktopServer() as server:
+    with DesktopServer(workspace=tmp_path) as server:
         port = server.actual_port
         for path in ("/api/help", "/api/help/alpha"):
             status, body = _get(server, path, host=f"evil.example:{port}")

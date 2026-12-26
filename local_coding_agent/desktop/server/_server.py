@@ -18,6 +18,13 @@ from ...profiles import get_profile
 from ...redaction import redact_data
 from ...stats import DelegationStats
 from ...task import TaskEnvelope
+from ...task_queue_store import (
+    PersistenceError,
+    TaskQueueReadError,
+    read_task_records_unlocked,
+    task_queue_lock,
+    write_json_atomic,
+)
 from ._handlers import (
     DesktopRequestHandler,
     build_queue_controller,
@@ -36,7 +43,8 @@ from ._models import (
 
 # How often the background task worker polls the store for queued records.
 _TASK_POLL_INTERVAL = 0.3
-# Bounded wait for an abandoned model call to finish before the slot is released.
+# Poll interval while waiting for an abandoned model call to report real completion.
+# Expiry is never treated as proof that the call finished or that its slot is free.
 _TASK_COMPLETION_WAIT_SECONDS = 120.0
 # shortcut: raw patch/checks and file paths stay verbatim in workspace JSON so
 # Apply/retry work; transcripts, goals, summaries, errors and check output are masked before save.
@@ -72,10 +80,6 @@ def _sanitize_task_record(record: Mapping[str, Any]) -> dict[str, Any]:
     if record.get("checks_redacted") is True or cleaned.get("checks") != record.get("checks"):
         cleaned["checks_redacted"] = True
     return cleaned
-
-
-class PersistenceError(RuntimeError):
-    """A desktop state file could not be read or durably replaced."""
 
 
 class DesktopServer:
@@ -127,6 +131,7 @@ class DesktopServer:
         self.last_applied_session_id: str | None = None
         self.last_applied_baseline: dict[str, tuple[str | None, bytes | None]] | None = None
         self.last_applied_task_id: str | None = None
+        self.last_applied_task_version: str | None = None
         self.apply_lock = threading.Lock()
         # ponytail: monotonically-increasing counter drives the hybrid classifier's
         # periodic re-evaluation cadence (classify_mode counter % n_every == 0).
@@ -212,38 +217,23 @@ class DesktopServer:
 
     @staticmethod
     def _atomic_write_json(path: Path, value: Any) -> None:
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
-            temporary.replace(path)
-        except Exception as error:
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-            raise PersistenceError(f"Cannot atomically write {path.name}: {error}") from error
+        write_json_atomic(path, value)
 
     # ---- Background task queue store (newest first, capped at 100) ----
 
     def load_tasks(self) -> list[dict[str, Any]]:
-        if not self.tasks_file.exists():
-            return []
-        try:
-            data = json.loads(self.tasks_file.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        if not isinstance(data, list):
-            return []
-        if self._legacy_tasks_checked:
-            return data
-        sanitized = [_sanitize_task_record(t) if isinstance(t, Mapping) else t for t in data]
-        if sanitized != data:
-            # Raises PersistenceError on failure; the checked flag stays False so a
-            # later read retries the migration instead of returning raw on-disk data.
-            self._write_tasks(sanitized)
-        else:
-            self._legacy_tasks_checked = True
-        return sanitized
+        with task_queue_lock(self.tasks_file):
+            data = read_task_records_unlocked(self.tasks_file)
+            if self._legacy_tasks_checked:
+                return data
+            sanitized = [_sanitize_task_record(t) for t in data]
+            if sanitized != data:
+                # Raises PersistenceError on failure; the checked flag stays False so a
+                # later read retries the migration instead of returning raw on-disk data.
+                self._write_tasks(sanitized)
+            else:
+                self._legacy_tasks_checked = True
+            return sanitized
 
     def _write_tasks(self, tasks: list[dict[str, Any]]) -> None:
         sanitized = [
@@ -254,29 +244,30 @@ class DesktopServer:
         self._legacy_tasks_checked = True
 
     def save_task(self, task: dict[str, Any]) -> dict[str, Any]:
-        tasks = [t for t in self.load_tasks() if t.get("id") != task.get("id")]
-        tasks.insert(0, task)
-        self._write_tasks(tasks)
-        stored = self.get_task(str(task.get("id")))
-        return stored if stored is not None else _redact_storage_record(task, _TASK_STORAGE_PRESERVE_KEYS)
+        with task_queue_lock(self.tasks_file):
+            tasks = [t for t in self.load_tasks() if t.get("id") != task.get("id")]
+            tasks.insert(0, task)
+            self._write_tasks(tasks)
+        return _sanitize_task_record(task)
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         return next((t for t in self.load_tasks() if t.get("id") == task_id), None)
 
     def update_task(self, task_id: str, **fields: Any) -> dict[str, Any] | None:
         """Patch a stored record; callers hold ``task_queue_lock``."""
-        tasks = self.load_tasks()
-        updated: dict[str, Any] | None = None
-        for index, record in enumerate(tasks):
-            if record.get("id") == task_id:
-                record.update(fields)
-                tasks[index] = record
-                updated = record
-                break
-        if updated is not None:
-            self._write_tasks(tasks)
-            return _redact_storage_record(updated, _TASK_STORAGE_PRESERVE_KEYS)
-        return None
+        with task_queue_lock(self.tasks_file):
+            tasks = self.load_tasks()
+            updated: dict[str, Any] | None = None
+            for index, record in enumerate(tasks):
+                if record.get("id") == task_id:
+                    record.update(fields)
+                    tasks[index] = record
+                    updated = record
+                    break
+            if updated is not None:
+                self._write_tasks(tasks)
+                return _redact_storage_record(updated, _TASK_STORAGE_PRESERVE_KEYS)
+            return None
 
     def _recover_interrupted_tasks(self) -> None:
         """Fail records left 'running' by a previous process.
@@ -285,17 +276,21 @@ class DesktopServer:
         gives this for free); a running Controller cannot survive its process,
         so its record fails honestly instead of hanging forever.
         """
-        tasks = self.load_tasks()
-        stuck = [t for t in tasks if t.get("status") == "running"]
-        if not stuck:
-            return
-        for record in stuck:
-            now = time.time()
-            record["status"] = "failed"
-            record["finished_at"] = now
-            record["slot_released_at"] = now
-            record["error"] = "server restarted while the task was running"
-        self._write_tasks(tasks)
+        with task_queue_lock(self.tasks_file):
+            try:
+                tasks = self.load_tasks()
+            except TaskQueueReadError:
+                return  # keep the unreadable file intact; the API reports it explicitly
+            stuck = [t for t in tasks if t.get("status") == "running"]
+            if not stuck:
+                return
+            for record in stuck:
+                now = time.time()
+                record["status"] = "failed"
+                record["finished_at"] = now
+                record["slot_released_at"] = now
+                record["error"] = "server restarted while the task was running"
+            self._write_tasks(tasks)
 
     # ---- Background task worker ----
 
@@ -343,7 +338,12 @@ class DesktopServer:
             if current is None or current.get("status") != "queued":
                 return  # cancelled between pick-up and execution
             self._task_events[task_id] = cancel_event
-            self.update_task(task_id, status="running", started_at=time.time())
+            proposal_version = current.get("version")
+            if not isinstance(proposal_version, str) or not proposal_version.strip():
+                proposal_version = secrets.token_hex(16)
+            self.update_task(
+                task_id, status="running", started_at=time.time(), version=proposal_version
+            )
         try:
             files = [str(f) for f in (record.get("files") or [])]
             if not files:
@@ -390,7 +390,10 @@ class DesktopServer:
             if not getattr(controller, "_tracks_completion", False):
                 completion_event.set()
             else:
-                completion_event.wait(timeout=_TASK_COMPLETION_WAIT_SECONDS)
+                # A wait timeout is only a poll boundary, not proof the model call ended.
+                # Keep the slot until the real completion event fires.
+                while not completion_event.wait(timeout=_TASK_COMPLETION_WAIT_SECONDS):
+                    continue
             with self.task_queue_lock:
                 if cancel_event.is_set():
                     final_status = "cancelled"
@@ -431,6 +434,7 @@ class DesktopServer:
                     "patch": str(result.get("patch") or ""),
                     "checks_results": result_checks,
                     "error": error,
+                    "version": proposal_version,
                     "test_edits": result.get("test_edits") is True,
                     "test_files": [
                         str(name) for name in result_test_files if isinstance(name, str) and name

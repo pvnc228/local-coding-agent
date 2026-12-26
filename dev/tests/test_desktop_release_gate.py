@@ -505,8 +505,8 @@ def test_desktop_html_uses_only_packaged_frontend_assets():
     assert 'src="/assets/lucide.min.js"' in html
 
 
-def test_desktop_server_serves_packaged_frontend_assets():
-    with DesktopServer() as server:
+def test_desktop_server_serves_packaged_frontend_assets(tmp_path):
+    with DesktopServer(workspace=tmp_path) as server:
         for path, expected_type, marker in (
             ("/assets/tailwind.css", "text/css", b"--tw-"),
             ("/assets/lucide.min.js", "javascript", b"lucide"),

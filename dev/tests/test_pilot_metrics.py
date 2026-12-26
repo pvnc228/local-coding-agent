@@ -361,19 +361,57 @@ def test_unknown_explicit_hint_kind_is_preserved_in_breakdown(tmp_path):
     assert "manual_note: 1 / 1" in summary
 
 
-def test_hint_samples_classification():
-    fixture = json.loads(
-        (Path(__file__).parent / "fixtures" / "hints" / "hint_samples.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    hints = fixture["hints"]
-    expected_classes = {"none", "direction", "api_example", "helper_snippet", "oracle"}
-    assert len(hints) == 11
-    assert len({item["id"] for item in hints}) == len(hints)
-    assert {item["expected"] for item in hints} == expected_classes
-    for item in hints:
-        assert metrics_module.classify_hint_kind(item["text"]) == item["expected"], item["id"]
+HINT_SAMPLES = [('none-blank', '', 'none'),
+ ('none-whitespace', '   \n', 'none'),
+ ('direction-change-line', 'Change only the target line and leave everything else untouched.', 'direction'),
+ ('direction-ru-not-ready', 'Это не готовый код, а только направление.', 'direction'),
+ ('api-example-new', 'Existing API example from another module: new Job("sample").Run(1, 2);', 'api_example'),
+ ('api-example-helper-call',
+  'Existing helper call from another unit: Registry.Open("sample") returns a handle.',
+  'api_example'),
+ ('helper-same-core',
+  'Existing helper in the same core: Registry.BuildTask() returns a task.',
+  'helper_snippet'),
+ ('helper-directive', 'Use the helper to create the value.', 'helper_snippet'),
+ ('oracle-replace', 'Replace the placeholder line with exactly:\nresult = build(1, 2)', 'oracle'),
+ ('oracle-registration',
+  'Use exactly this registration (replace only the empty line):\nentry = new Entry()',
+  'oracle'),
+ ('oracle-ru-ready', 'Здесь готовый код для вставки.', 'oracle')]
+
+REQUIRED_HINT_IDS = {
+    "none-blank",
+    "none-whitespace",
+    "direction-change-line",
+    "direction-ru-not-ready",
+    "api-example-new",
+    "api-example-helper-call",
+    "helper-same-core",
+    "helper-directive",
+    "oracle-replace",
+    "oracle-registration",
+    "oracle-ru-ready",
+}
+
+
+@pytest.mark.parametrize(
+    ("hint_id", "text", "expected"),
+    HINT_SAMPLES,
+    ids=[item[0] for item in HINT_SAMPLES],
+)
+def test_hint_samples_classification(hint_id, text, expected):
+    assert hint_id
+    assert metrics_module.classify_hint_kind(text) == expected, hint_id
+
+
+def test_hint_samples_cover_required_classes_and_ids():
+    ids = [item[0] for item in HINT_SAMPLES]
+    assert len(HINT_SAMPLES) == 11
+    assert len(set(ids)) == len(ids)
+    assert set(ids) == REQUIRED_HINT_IDS
+    assert {item[2] for item in HINT_SAMPLES} == {
+        "none", "direction", "api_example", "helper_snippet", "oracle"
+    }
 
 
 @pytest.mark.parametrize(

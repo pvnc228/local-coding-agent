@@ -821,6 +821,123 @@ def test_snapshot_failure_completes_reservation_and_notifies_waiters(tmp_path):
     assert service.proposal_preview("caller", "fixture", "E")["status"] == "accepted"
 
 
+def test_persisted_preview_version_is_stable_across_restart_until_recreated(tmp_path):
+    import sys
+
+    target = tmp_path / "value.py"
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+    check = f'"{sys.executable}" -B -c "pass"'
+    patch = (
+        "diff --git a/value.py b/value.py\n--- a/value.py\n+++ b/value.py\n"
+        "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+    )
+    store_dir = tmp_path / "idempotency"
+    response = {
+        "message": {
+            "role": "assistant",
+            "content": json.dumps({
+                "status": "candidate", "summary": "change", "patch": patch, "checks": [], "risks": []
+            }),
+        }
+    }
+
+    def service(max_cached: int = 8, store: Path = store_dir) -> DelegationService:
+        return DelegationService(
+            {"fixture": tmp_path},
+            model_factory=lambda profile: FakeModel(response),
+            max_cached_results=max_cached,
+            idempotency_dir=store,
+        )
+
+    def request(key: str, goal: str = "change") -> DelegationRequest:
+        return DelegationRequest(
+            request_id=key,
+            workspace_ref="fixture",
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(id=key, goal=goal, files=("value.py",), checks=(check,)),
+        )
+
+    first = service()
+    assert first.delegate("caller", request("A"))["status"] == "accepted"
+    preview_before = first.proposal_preview("caller", "fixture", "A")
+    assert isinstance(preview_before.get("version"), str) and preview_before["version"]
+
+    restarted = service()
+    preview_restarted = restarted.proposal_preview("caller", "fixture", "A")
+    assert preview_restarted["version"] == preview_before["version"]
+    applied = restarted.apply(
+        "caller", "fixture", "A", expected_version=preview_restarted["version"]
+    )
+    assert applied.get("applied") is True, applied
+    assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # Recreating the same proposal after eviction, with identical diff and goal,
+    # must produce a new non-empty version and reject the old confirmation.
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+    evicting = service(max_cached=1, store=tmp_path / "idempotency-recreate")
+    assert evicting.delegate("caller", request("A"))["status"] == "accepted"
+    version_one = evicting.proposal_preview("caller", "fixture", "A")["version"]
+    assert evicting.delegate("caller", request("B", "other"))["status"] == "accepted"
+    assert evicting.delegate("caller", request("A"))["status"] == "accepted"
+    version_two = evicting.proposal_preview("caller", "fixture", "A")["version"]
+    assert version_two and version_two != version_one
+    stale = evicting.apply("caller", "fixture", "A", expected_version=version_one)
+    assert stale["status"] == "failed"
+    assert stale["error"]["kind"] == "apply_confirmation_mismatch"
+    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_persisted_eviction_does_not_resurrect_old_version_on_restart(tmp_path):
+    response = {
+        "message": {
+            "role": "assistant",
+            "content": json.dumps(
+                {"status": "candidate", "summary": "ok", "patch": "", "checks": [], "risks": []}
+            ),
+        }
+    }
+    store = tmp_path / "store"
+    first_workspace = tmp_path / "a"
+    second_workspace = tmp_path / "b"
+    for workspace in (first_workspace, second_workspace):
+        workspace.mkdir()
+        (workspace / "allowed.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    first = DelegationService(
+        {"a": first_workspace, "b": second_workspace},
+        model_factory=lambda profile: FakeModel(response),
+        max_cached_results=2,
+        idempotency_dir=store,
+    )
+
+    def request(workspace_ref: str) -> DelegationRequest:
+        return DelegationRequest(
+            request_id="same-request",
+            workspace_ref=workspace_ref,
+            model_profile="qwen2.5-1.5b",
+            task=TaskEnvelope(
+                id="t", goal="inspect", files=("allowed.py",)
+            ),
+        )
+
+    assert first.delegate("caller", request("a"))["status"] == "accepted"
+    old_version = first.proposal_preview("caller", "a", "same-request")["version"]
+    assert first.delegate("caller", request("b"))["status"] == "accepted"
+
+    calls = []
+    second = DelegationService(
+        {"a": first_workspace, "b": second_workspace},
+        model_factory=lambda profile: calls.append(profile) or FakeModel(response),
+        max_cached_results=1,
+        idempotency_dir=store,
+    )
+    replayed = second.delegate("caller", request("a"))
+    assert replayed["status"] == "accepted"
+    assert len(calls) == 1
+    new_version = second.proposal_preview("caller", "a", "same-request")["version"]
+    assert new_version and new_version != old_version
+
+
 def test_preview_version_changes_after_eviction_and_old_confirmation_is_rejected(tmp_path):
     import sys
 

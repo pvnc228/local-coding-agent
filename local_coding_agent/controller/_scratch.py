@@ -102,10 +102,15 @@ def workspace_fingerprint(
                 return None
             data = source.read_bytes()
             after = source.lstat()
-            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            mode = stat.S_IMODE(before.st_mode)
+            if (
+                (before.st_size, before.st_mtime_ns, mode)
+                != (after.st_size, after.st_mtime_ns, stat.S_IMODE(after.st_mode))
+            ):
                 return None
             encoded = relative.as_posix().encode('utf-8', 'surrogatepass')
             digest.update(len(encoded).to_bytes(4, 'big') + encoded)
+            digest.update(mode.to_bytes(4, 'big'))
             digest.update(len(data).to_bytes(8, 'big') + data)
         return digest.hexdigest()
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -158,9 +163,12 @@ def scratch_workspace(workspace: str | Path, *, cancel_event: Event | None = Non
                         raise ValueError('workspace changed during scratch copy')
                     dst.write(block)
             after = source.lstat()
-            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            if (
+                (before.st_size, before.st_mtime_ns, stat.S_IMODE(before.st_mode))
+                != (after.st_size, after.st_mtime_ns, stat.S_IMODE(after.st_mode))
+            ):
                 raise ValueError('workspace changed during scratch copy')
-            shutil.copymode(source, destination)
+            os.chmod(destination, stat.S_IMODE(before.st_mode))
         audit.append({'event': 'scratch_created', 'files': len(list(target.rglob('*'))), 'bytes': total})
         yield target
     finally:

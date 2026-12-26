@@ -24,11 +24,74 @@ from local_coding_agent.task import TaskEnvelope
 from local_coding_agent.tool_call_parser import extract_tool_calls
 from local_coding_agent.validators import validate_candidate
 
-CASES = json.loads(
-    (Path(__file__).parent / "fixtures" / "tool_errors" / "cases.json").read_text(
-        encoding="utf-8"
-    )
-)
+CASES = {'wrong_paths': [{'tool': 'read_file', 'arguments': {'path': 'secret.txt'}, 'error_contains': 'allowlist'},
+                 {'tool': 'read_file',
+                  'arguments': {'path': '../secret.txt'},
+                  'error_contains': 'escapes workspace'},
+                 {'tool': 'read_file',
+                  'arguments': {'path': 'src/../secret.txt'},
+                  'error_contains': 'allowlist'},
+                 {'tool': 'search_text',
+                  'arguments': {'query': 'VALUE', 'paths': ['secret.txt']},
+                  'error_contains': 'allowlist'},
+                 {'tool': 'propose_patch',
+                  'arguments': {'edits': [{'file': 'secret.txt', 'search': 'a', 'replace': 'b'}]},
+                  'result_error_contains': 'allowlist'},
+                 {'tool': 'propose_patch',
+                  'arguments': {'edits': [{'file': '../secret.txt', 'search': 'a', 'replace': 'b'}]},
+                  'result_error_contains': 'escapes workspace'}],
+ 'dual_patch_and_edits': {'arguments': {'patch': 'diff --git a/src/allowed.py b/src/allowed.py\n'
+                                                 '--- a/src/allowed.py\n'
+                                                 '+++ b/src/allowed.py\n'
+                                                 '@@ -1 +1 @@\n'
+                                                 '-VALUE = 42\n'
+                                                 '+VALUE = 43\n',
+                                        'edits': [{'file': 'src/allowed.py',
+                                                   'search': 'VALUE = 42\n',
+                                                   'replace': 'VALUE = 43\n'}]},
+                          'error_contains': 'not both',
+                          'prescription_code': 'ERR_DUAL_FORMAT'},
+ 'empty_patch_object': {'arguments': {},
+                        'error_contains': 'patch or edits must be provided',
+                        'prescription_code': 'ERR_MISSING_CHANGES'},
+ 'empty_edits': {'arguments': {'edits': []},
+                 'error_contains': 'patch or edits must be provided',
+                 'prescription_code': 'ERR_MISSING_CHANGES'},
+ 'missing_arguments': [{'tool': 'read_file',
+                        'arguments': {},
+                        'error_contains': 'path must be a non-empty string'},
+                       {'tool': 'search_text',
+                        'arguments': {},
+                        'error_contains': 'query must be a non-empty string'},
+                       {'tool': 'search_text',
+                        'arguments': {'query': 'VALUE', 'paths': 'src/allowed.py'},
+                        'error_contains': 'paths must be a list'},
+                       {'tool': 'run_tests',
+                        'arguments': {},
+                        'error_contains': 'command must be a non-empty string'},
+                       {'tool': 'list_files',
+                        'arguments': {'path': 'missing-dir'},
+                        'error_contains': 'directory does not exist'}],
+ 'edits_missing_fields': [{'arguments': {'edits': [{'file': 'src/allowed.py', 'search': 'VALUE = 42\n'}]},
+                           'result_error_equals': 'propose_patch rejected: edit replace must be a string'},
+                          {'arguments': {'edits': [{'file': 'src/allowed.py', 'replace': 'VALUE = 43\n'}]},
+                           'result_error_equals': 'propose_patch rejected: edit search must be a non-empty '
+                                                  'string'},
+                          {'arguments': {'edits': [{'search': 'VALUE = 42\n', 'replace': 'VALUE = 43\n'}]},
+                           'result_error_equals': 'propose_patch rejected: edit file must be a non-empty '
+                                                  'string'}],
+ 'truncated_json_calls': [{'text': '<tool_call>{"name": "read_file", "arguments": {"path": '
+                                   '"src/allowed.py"}</tool_call>',
+                           'error_contains': 'malformed JSON',
+                           'remaining_contains': '<tool_call>'},
+                          {'text': '<tool_call>{"name": "read_file"</tool_call>',
+                           'error_contains': 'malformed JSON',
+                           'remaining_contains': '<tool_call>'},
+                          {'text': '<tool_call>{"name": "read_file", "arguments": "truncated"}</tool_call>',
+                           'error_contains': 'arguments are required',
+                           'remaining_contains': '<tool_call>'}],
+ 'helper_outside_allowlist': [{'query': 'helper_value', 'paths': ['src']},
+                              {'query': 'helper_value', 'paths': ['src/secret_helper.py']}]}
 
 
 class ScriptedModel:
@@ -148,6 +211,30 @@ def _last_user_content(model: ScriptedModel, request_index: int) -> str:
         if message.get("role") == "user" and isinstance(message.get("content"), str)
     ]
     return contents[-1] if contents else ""
+
+
+REQUIRED_TOOL_ERROR_GROUPS = {
+    "wrong_paths": {"count": 6, "tools": ["read_file", "read_file", "read_file", "search_text", "propose_patch", "propose_patch"]},
+    "dual_patch_and_edits": {"keys": ["arguments", "error_contains", "prescription_code"]},
+    "empty_patch_object": {"keys": ["arguments", "error_contains", "prescription_code"]},
+    "empty_edits": {"keys": ["arguments", "error_contains", "prescription_code"]},
+    "missing_arguments": {"count": 5, "tools": ["read_file", "search_text", "search_text", "run_tests", "list_files"]},
+    "edits_missing_fields": {"count": 3},
+    "truncated_json_calls": {"count": 3},
+    "helper_outside_allowlist": {"count": 2},
+}
+
+
+def test_tool_error_cases_cover_required_groups():
+    assert set(CASES) == set(REQUIRED_TOOL_ERROR_GROUPS)
+    for group, spec in REQUIRED_TOOL_ERROR_GROUPS.items():
+        value = CASES[group]
+        if "keys" in spec:
+            assert list(value) == spec["keys"], group
+        else:
+            assert isinstance(value, list) and len(value) == spec["count"], group
+        if "tools" in spec:
+            assert [item["tool"] for item in value] == spec["tools"], group
 
 
 @pytest.mark.parametrize(
