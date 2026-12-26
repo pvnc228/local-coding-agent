@@ -1,0 +1,86 @@
+{
+  "name": "invented_api_repair",
+  "description": "An invented Power.Taunt field fails the scratch check with CS0117; the repaired candidate uses only existing APIs and passes.",
+  "source": "cleaned from C106 five-card invented API failures (Power.Taunt/Battlecry, choices[0], Zone.BACKLINE)",
+  "tags": ["invented_api", "csharp", "repair", "scratch"],
+  "task": {
+    "id": "replay-invented-api",
+    "goal": "Implement the card effect in src/Card.cs.",
+    "files": ["src/Card.cs"],
+    "checks": ["{python} check_card.py"]
+  },
+  "controller": {"max_turns": 4, "max_retries": 1, "max_repair_rounds": 2},
+  "workspace": {
+    "src/Card.cs": [
+      "public static class Card",
+      "{",
+      "    public static void Register()",
+      "    {",
+      "        cards[\"DEMO_001\"] = new CardDef();",
+      "    }",
+      "}"
+    ],
+    "check_card.py": [
+      "from pathlib import Path",
+      "import sys",
+      "",
+      "text = Path(\"src/Card.cs\").read_text(encoding=\"utf-8\")",
+      "if \"Taunt\" in text:",
+      "    print(\"src/Card.cs(5,9): error CS0117: 'Power' does not contain a definition for 'Taunt'\")",
+      "    sys.exit(1)",
+      "if text.count(\"(\") != text.count(\")\"):",
+      "    print(\"src/Card.cs(7,13): error CS1026: ) expected\")",
+      "    sys.exit(1)",
+      "if \"new CardDef(new Power\" not in text:",
+      "    print(\"src/Card.cs(5,9): error CS1003: Syntax error, ',' expected\")",
+      "    sys.exit(1)",
+      "sys.exit(0)"
+    ]
+  },
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "content_json": {
+          "status": "candidate",
+          "summary": "Add the card with Taunt on Power.",
+          "edits": [
+            {
+              "file": "src/Card.cs",
+              "search": "        cards[\"DEMO_001\"] = new CardDef();",
+              "replace": "        cards[\"DEMO_001\"] = new CardDef(new Power\n        {\n            Taunt = true,\n            PowerTask = new CustomTask((g, c, s, t, st) =>\n            {\n                Effect();\n            })\n        });"
+            }
+          ],
+          "checks": [],
+          "risks": []
+        }
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content_json": {
+          "status": "candidate",
+          "summary": "Use only existing Power fields.",
+          "edits": [
+            {
+              "file": "src/Card.cs",
+              "search": "        cards[\"DEMO_001\"] = new CardDef();",
+              "replace": "        cards[\"DEMO_001\"] = new CardDef(new Power\n        {\n            PowerTask = new CustomTask((g, c, s, t, st) =>\n            {\n                Effect();\n            })\n        });"
+            }
+          ],
+          "checks": [],
+          "risks": []
+        }
+      }
+    }
+  ],
+  "expected": {
+    "status": "accepted",
+    "model_calls": 2,
+    "checks_passed": true,
+    "audit_events_include": ["post_apply_check", "repair_feedback"],
+    "audit_counts": {"post_apply_check": 2, "repair_feedback": 1},
+    "messages_include": ["CS0117"]
+  }
+}

@@ -144,6 +144,8 @@ DESKTOP_CLIENT_JS = r"""
     let activeCtxOverride = null;
     let SELECTED_MODE = 'hybrid';
     let modelProviders = {};  // model id -> backend ('ollama' | 'llama_server'), from /api/models
+    let modelEndpoints = {};  // profile/model id -> configured endpoint from /api/models
+    let serverEndpoints = { ollama: '', llama_server: '' };
     let rollbackAvailable = false;
     let lastAppliedId = null;  // session or task whose patch this page applied last; the server rolls back only that one
 
@@ -469,21 +471,37 @@ DESKTOP_CLIENT_JS = r"""
         const currentVal = select.value || activeProfile;
         select.innerHTML = '';
         modelProviders = {};
+        modelEndpoints = {};
 
         // 1. Ollama Installed Models (backend reachability is reported honestly)
         const ollamaModels = (data.backends && data.backends.ollama && data.backends.ollama.models) || [];
         const ollamaOnline = Boolean(data.backends && data.backends.ollama && data.backends.ollama.online);
+        const ollamaEndpoint = (data.backends && data.backends.ollama && data.backends.ollama.endpoint) || '';
         // 3. llama-server Active Models
         const llamaModels = (data.backends && data.backends.llama_server && data.backends.llama_server.models) || [];
+        const llamaEndpoint = (data.backends && data.backends.llama_server && data.backends.llama_server.endpoint) || '';
+        if (ollamaEndpoint) serverEndpoints.ollama = ollamaEndpoint;
+        if (llamaEndpoint) serverEndpoints.llama_server = llamaEndpoint;
+        setEndpointLabel('ollamaEndpointLabel', ollamaEndpoint || serverEndpoints.ollama);
+        setEndpointLabel('llamaEndpointLabel', llamaEndpoint || serverEndpoints.llama_server);
 
         // Record provider for every known id so the top-bar backend label and
         // online-dot logic read reality instead of guessing from the name.
-        const recordProviders = (ids, provider) => {
-          (ids || []).forEach(id => { if (id) modelProviders[id] = provider; });
+        const recordProviders = (ids, provider, endpoint) => {
+          (ids || []).forEach(id => {
+            if (!id) return;
+            modelProviders[id] = provider;
+            if (endpoint) modelEndpoints[id] = endpoint;
+          });
         };
-        recordProviders(ollamaModels, 'ollama');
-        recordProviders(llamaModels, 'llama_server');
-        (data.profiles || []).forEach(p => { if (p && p.name) modelProviders[p.name] = p.provider === 'openai' ? 'llama_server' : 'ollama'; });
+        recordProviders(ollamaModels, 'ollama', ollamaEndpoint);
+        recordProviders(llamaModels, 'llama_server', llamaEndpoint);
+        (data.profiles || []).forEach(p => {
+          if (p && p.name) {
+            modelProviders[p.name] = p.provider === 'openai' ? 'llama_server' : 'ollama';
+            if (p.endpoint) modelEndpoints[p.name] = p.endpoint;
+          }
+        });
 
         if (ollamaModels.length > 0) {
           const optGroup = document.createElement('optgroup');
@@ -501,10 +519,10 @@ DESKTOP_CLIENT_JS = r"""
 
         // 2. Local GGUF Models from Persistent Registry (Discovered across system drives)
         const localGgufs = (data.backends && data.backends.local_gguf && data.backends.local_gguf.models) || [];
-        recordProviders(localGgufs.map(g => g.id || g.name), 'llama_server');
+        recordProviders(localGgufs.map(g => g.id || g.name), 'llama_server', llamaEndpoint);
         if (localGgufs.length > 0) {
           const optGroup = document.createElement('optgroup');
-          optGroup.label = 'Local GGUF → launches llama-server (:8080)';
+          optGroup.label = `Local GGUF → launches llama-server${llamaEndpoint ? ` (${endpointHost(llamaEndpoint)})` : ''}`;
           localGgufs.forEach(g => {
             const opt = document.createElement('option');
             opt.value = g.id || g.name;
@@ -517,7 +535,7 @@ DESKTOP_CLIENT_JS = r"""
         // 3. llama-server Active Models
         if (llamaModels.length > 0) {
           const optGroup = document.createElement('optgroup');
-          optGroup.label = 'Active in llama-server (:8080)';
+          optGroup.label = `Active in llama-server${llamaEndpoint ? ` (${endpointHost(llamaEndpoint)})` : ''}`;
           llamaModels.forEach(m => {
             const opt = document.createElement('option');
             opt.value = m;
@@ -820,13 +838,23 @@ DESKTOP_CLIENT_JS = r"""
       const provEl = document.getElementById('profProvider');
       const endEl = document.getElementById('profEndpoint');
       if (provEl) provEl.textContent = isLlama ? 'llama-server' : 'ollama';
-      if (endEl) endEl.textContent = isLlama ? 'http://127.0.0.1:8080' : 'http://127.0.0.1:11434';
+      const effectiveEndpoint = modelEndpoints[val] || serverEndpoints[isLlama ? 'llama_server' : 'ollama'] || '';
+      if (endEl) endEl.textContent = effectiveEndpoint || '—';
 
       if (!silent) showToast(`Active profile: ${val}`);
     }
 
     function setDot(el, state) {
       if (el) el.className = `dot dot--${state}`;
+    }
+
+    function endpointHost(endpoint) {
+      return String(endpoint || '').replace(/^https?:\/\//i, '').replace(/\/$/, '');
+    }
+
+    function setEndpointLabel(id, endpoint) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = endpoint || '—';
     }
 
     async function pollStatus() {
@@ -867,21 +895,33 @@ DESKTOP_CLIENT_JS = r"""
             if (gTemp) gTemp.textContent = Number.isFinite(v.temp_c) ? `${v.temp_c}°C` : '—';
           }
 
-          // Real Server status
+          // Real Server status — render configured endpoints from /api/status, never hardcoded ports.
           const ollamaOnline = Boolean(data.servers && data.servers.ollama && data.servers.ollama.online);
           const llamaOnline = Boolean(data.servers && data.servers.llama_server && data.servers.llama_server.online);
           const llamaStatus = (data.servers && data.servers.llama_server && data.servers.llama_server.status) || (llamaOnline ? 'ready' : 'offline');
+          const ollamaEndpoint = (data.servers && data.servers.ollama && data.servers.ollama.endpoint) || serverEndpoints.ollama || '';
+          const llamaEndpoint = (data.servers && data.servers.llama_server && data.servers.llama_server.endpoint) || serverEndpoints.llama_server || '';
+          if (ollamaEndpoint) serverEndpoints.ollama = ollamaEndpoint;
+          if (llamaEndpoint) serverEndpoints.llama_server = llamaEndpoint;
+          setEndpointLabel('ollamaEndpointLabel', ollamaEndpoint);
+          setEndpointLabel('llamaEndpointLabel', llamaEndpoint);
 
           setDot(document.getElementById('dotOllama'), ollamaOnline ? 'ok' : 'bad');
           const labelOllama = document.getElementById('labelOllamaStatus');
-          if (labelOllama) labelOllama.textContent = ollamaOnline ? 'Online (port 11434)' : 'Offline';
+          if (labelOllama) {
+            const host = endpointHost(ollamaEndpoint);
+            labelOllama.textContent = ollamaOnline
+              ? `Online${host ? ` (${host})` : ' (endpoint unknown)'}`
+              : 'Offline';
+          }
 
           setDot(document.getElementById('dotLlama'), llamaStatus === 'loading' ? 'wait' : (llamaOnline ? 'ok' : 'bad'));
           const labelLlama = document.getElementById('labelLlamaStatus');
           if (labelLlama) {
+            const host = endpointHost(llamaEndpoint);
             labelLlama.textContent = llamaStatus === 'loading'
-              ? 'Loading weights into VRAM (:8080)…'
-              : (llamaOnline ? 'Online (port 8080)' : 'Offline');
+              ? `Loading weights into VRAM${host ? ` (${host})` : ' (endpoint unknown)'}…`
+              : (llamaOnline ? `Online${host ? ` (${host})` : ' (endpoint unknown)'}` : 'Offline');
           }
 
           const isCurrentLlama = resolveProviderFromRegistry(activeProfile) === 'llama_server';
@@ -1439,7 +1479,9 @@ DESKTOP_CLIENT_JS = r"""
             session_id: activeSession.id,
             patch: activeSession.patch,
             checks: checks,
-            files: (activeSession.files && activeSession.files.length) ? activeSession.files : (activeSession.file ? [activeSession.file] : [])
+            files: (activeSession.files && activeSession.files.length) ? activeSession.files : (activeSession.file ? [activeSession.file] : []),
+            allow_test_edits: Boolean(activeSession.allow_test_edits),
+            test_files: Array.isArray(activeSession.test_files_policy) ? activeSession.test_files_policy : []
           })
         });
         const data = await res.json();
@@ -1455,6 +1497,9 @@ DESKTOP_CLIENT_JS = r"""
           activeSession.workspace_state = data.workspace_state || 'original';
           activeSession.outcome = data.outcome || 'applied';
           activeSession.risks = data.risks || [];
+          activeSession.test_edits = data.test_edits === true;
+          activeSession.test_files = Array.isArray(data.test_files) ? data.test_files : [];
+          activeSession.redacted_secrets = Number(data.redacted_secrets) || 0;
           updateChatControls(activeSession);
           renderSessions(activeSessionFilter);
           refreshSessionGalley(activeSession);
@@ -1466,6 +1511,9 @@ DESKTOP_CLIENT_JS = r"""
           activeSession.workspace_state = data.workspace_state || 'unknown';
           activeSession.outcome = data.outcome || 'unknown';
           activeSession.risks = data.risks || [];
+          activeSession.test_edits = data.test_edits === true;
+          activeSession.test_files = Array.isArray(data.test_files) ? data.test_files : [];
+          activeSession.redacted_secrets = Number(data.redacted_secrets) || 0;
           activeSession.checks = checks;
           activeSession.test_evidence = data.checks || [];
           if (data.checks && data.checks.length && data.checks.some(c => !c.passed)) {
@@ -1877,11 +1925,13 @@ DESKTOP_CLIENT_JS = r"""
 
       // Only the reply's own id: a reply without one must not inherit the active session's number.
       const replyId = data.task_id || data.id;
-      const head = `
+    const head = `
         <div class="galley-head">
           ${galleyNo(replyId) ? `<span class="mono">${galleyNo(replyId)}</span>` : ""}
           <span class="mono">${escapeHtml(data.profile || activeProfile)}</span>
           ${modeLabel ? `<span>${escapeHtml(modeLabel.charAt(0).toUpperCase() + modeLabel.slice(1))}</span>` : ''}
+          ${data.test_edits ? `<span class="tag tone-amber" title="${escapeAttr(Array.isArray(data.test_files) ? data.test_files.join(', ') : '')}">TEST EDITS${Array.isArray(data.test_files) && data.test_files.length ? `: ${escapeHtml(data.test_files.join(', '))}` : ''}</span>` : ''}
+          ${Number(data.redacted_secrets) > 0 ? `<span class="tag">REDACTED ${Number(data.redacted_secrets)}</span>` : ''}
         </div>`;
 
       aiDiv.innerHTML = head + rows.map(r => `<div class="galley-cell">${r.cell}</div><aside class="galley-margin">${r.marks.join('')}</aside>`).join('');
@@ -1892,6 +1942,12 @@ DESKTOP_CLIENT_JS = r"""
     function escapeHtml(str) {
       if (!str) return '';
       return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function escapeAttr(str) {
+      if (str === null || str === undefined) return '';
+      return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
     }
 
     // ---- Native window ----
@@ -2117,29 +2173,185 @@ DESKTOP_CLIENT_JS = r"""
 
     // ---- Background Task Queue ----
     let TASKS = [];
+    let TASK_QUEUE = null;
+    let retryingTaskId = null;
+
+    function taskStageText(t) {
+      const hasPatch = Boolean(t.patch && t.patch.trim());
+      const stage = t.stage || ({
+        queued: 'queued',
+        running: 'running',
+        accepted: t.outcome === 'applied' ? 'applied'
+          : (t.outcome === 'rolled_back' ? 'rolled_back'
+            : (t.outcome === 'unknown' && hasPatch ? 'apply_unknown' : (hasPatch ? 'awaiting_verification' : 'completed'))),
+        failed: 'failed',
+        rejected: 'rejected',
+        cancelled: t.started_at ? 'cancelled_running' : 'cancelled_queued'
+      }[t.status] || t.status || 'unknown');
+      const labels = {
+        queued: 'Queued (waiting for backend slot)',
+        running: 'Running',
+        cancelling: 'Cancelling (backend slot still held)',
+        awaiting_verification: 'Patch proposed — awaiting verification (Apply)',
+        applied: 'Applied (checks passed)',
+        rolled_back: 'Apply failed — patch rolled back',
+        apply_unknown: 'Apply state unknown',
+        completed: 'Completed (no patch)',
+        rejected: 'Rejected',
+        failed: 'Failed',
+        cancelled_queued: 'Cancelled in queue (no slot used)',
+        cancelled_running: 'Cancelled while running (slot released)'
+      };
+      return labels[stage] || String(stage);
+    }
+
+    function taskSlotText(t) {
+      const labels = {
+        waiting: 'Waiting in queue (slot not held)',
+        held: (t.cancelling || t.stage === 'cancelling') ? 'Backend slot held — cancel requested' : 'Backend slot held',
+        released: 'Backend slot released',
+        not_acquired: 'No backend slot acquired',
+        unknown: 'Slot state unknown'
+      };
+      return labels[t.slot] || 'Slot state unknown';
+    }
+
+    function taskEvidenceText(attempt) {
+      const evidence = Array.isArray(attempt && attempt.checks_results) ? attempt.checks_results : [];
+      if (!evidence.length) {
+        const saved = Array.isArray(attempt && attempt.checks) ? attempt.checks.filter(Boolean) : [];
+        return saved.length ? `no check results yet (saved: ${saved.join(', ')})` : 'no check evidence';
+      }
+      return evidence.map(c => {
+        if (typeof c === 'string') return c;
+        if (!c || typeof c !== 'object') return '';
+        const command = c.command || c.name || 'check';
+        const passed = c.passed === true ? 'passed' : (c.passed === false ? 'failed' : 'unknown');
+        const exit = (c.exit_code !== undefined && c.exit_code !== null) ? ` exit ${c.exit_code}` : '';
+        return `${command}: ${passed}${exit}`;
+      }).filter(Boolean).join('; ') || 'no check evidence';
+    }
+
+    function taskObservationText(t) {
+      const parts = [];
+      if (t.queue_position) parts.push(`queue #${t.queue_position}`);
+      parts.push(taskStageText(t));
+      parts.push(`backend ${t.backend || 'unknown'}${t.profile ? ` (${t.profile})` : ''}`);
+      if (t.slot) parts.push(taskSlotText(t));
+      else if (t.status === 'queued') parts.push('Waiting in queue (slot not held)');
+      if (t.outcome) parts.push(`outcome ${t.outcome}`);
+      if (t.freshness) parts.push(`freshness ${t.freshness}`);
+      if (t.workspace_state) parts.push(`workspace ${t.workspace_state}`);
+      if (t.test_edits) parts.push(`test edits${Array.isArray(t.test_files) && t.test_files.length ? `: ${t.test_files.join(', ')}` : ''}`);
+      if (Number(t.redacted_secrets) > 0) parts.push(`redacted secrets ${Number(t.redacted_secrets)}`);
+      return parts.join(' · ');
+    }
+
+    function previousAttemptHtml(t) {
+      const prev = t.previous_attempt;
+      if (!prev) return '';
+      const profile = prev.profile ? ` · profile ${prev.profile}` : '';
+      const diagnosis = failureText(prev) || prev.summary || '';
+      const outcome = prev.outcome ? ` · outcome ${prev.outcome}` : '';
+      const freshness = prev.freshness ? ` · freshness ${prev.freshness}` : '';
+      const testEdits = prev.test_edits ? ` · test edits${Array.isArray(prev.test_files) && prev.test_files.length ? `: ${prev.test_files.join(', ')}` : ''}` : '';
+      const line = `Retry of ${prev.id || t.retry_of || 'previous attempt'} · previous ${prev.status || 'unknown'}${profile}`
+        + `${diagnosis ? `: ${diagnosis}` : ''}${outcome}${freshness}${testEdits} · evidence: ${taskEvidenceText(prev)}`;
+      return `<div class="task-meta task-attempt">${escapeHtml(line)}</div>`;
+    }
+
+    function setRetryFormMode(task) {
+      const note = document.getElementById('taskQueueRetryNote');
+      const goalEl = document.getElementById('taskQueueGoal');
+      const filesEl = document.getElementById('taskQueueFiles');
+      const checksEl = document.getElementById('taskQueueChecks');
+      const profileEl = document.getElementById('taskQueueProfile');
+      const allowTestEl = document.getElementById('taskQueueAllowTestEdits');
+      const btn = document.getElementById('btnSubmitTask');
+      const cancelBtn = document.getElementById('btnCancelTaskRetry');
+      if (task) {
+        retryingTaskId = task.id;
+        if (goalEl) { goalEl.value = task.goal || ''; goalEl.readOnly = true; }
+        if (filesEl) filesEl.value = (task.files || []).join(', ');
+        if (checksEl) { checksEl.value = (task.checks || []).join(', '); checksEl.readOnly = true; }
+        if (profileEl) profileEl.value = task.profile || '';
+        if (allowTestEl) allowTestEl.checked = Boolean(task.allow_test_edits);
+        if (note) {
+          note.classList.remove('hidden');
+          const reason = failureText(task);
+          note.textContent = `Retrying ${task.id} from ${task.status || 'previous attempt'}`
+            + `${reason ? `: ${reason}` : ''}. Checks are reused: ${(task.checks || []).join(', ') || 'none declared'}.`;
+        }
+        if (btn) btn.textContent = 'Retry task';
+        if (cancelBtn) cancelBtn.classList.remove('hidden');
+      } else {
+        retryingTaskId = null;
+        if (goalEl) { goalEl.value = ''; goalEl.readOnly = false; }
+        if (filesEl) filesEl.value = '';
+        if (checksEl) { checksEl.value = ''; checksEl.readOnly = false; }
+        if (profileEl) profileEl.value = '';
+        if (allowTestEl) allowTestEl.checked = false;
+        if (note) { note.classList.add('hidden'); note.textContent = ''; }
+        if (btn) btn.textContent = 'Queue task';
+        if (cancelBtn) cancelBtn.classList.add('hidden');
+      }
+    }
+
+    function startRetryTask(id) {
+      const t = TASKS.find(x => x.id === id);
+      if (!t) { showToast(`Task ${id} is not loaded`, 'warn'); return; }
+      if (t.status === 'queued' || t.status === 'running') {
+        showToast('Wait for the task to finish before retrying', 'warn');
+        return;
+      }
+      setRetryFormMode(t);
+      const filesEl = document.getElementById('taskQueueFiles');
+      if (filesEl && filesEl.focus) filesEl.focus();
+      showToast(`Retry form ready for ${id} — edit files or profile, then Retry task`);
+    }
+
+    function cancelTaskRetry() {
+      setRetryFormMode(null);
+    }
 
     async function submitQueuedTask(evt) {
       evt.preventDefault();
       const goalEl = document.getElementById('taskQueueGoal');
+      const retryId = retryingTaskId;
       const goal = (goalEl.value || '').trim();
-      if (!goal) {
+      if (!retryId && !goal) {
         showToast('Please enter a task goal', 'warn');
         return;
       }
       const csv = (id) => (document.getElementById(id).value || '').split(',').map(s => s.trim()).filter(Boolean);
-      const body = { goal: goal, files: csv('taskQueueFiles'), checks: csv('taskQueueChecks') };
       const prof = (document.getElementById('taskQueueProfile').value || '').trim();
-      if (prof) body.profile = prof;
+      const allowEl = document.getElementById('taskQueueAllowTestEdits');
+      const allowTestEdits = allowEl ? Boolean(allowEl.checked) : false;
+      let url = '/api/tasks';
+      let body;
+      if (retryId) {
+        body = { id: retryId, files: csv('taskQueueFiles'), allow_test_edits: allowTestEdits };
+        if (prof) body.profile = prof;
+        url = '/api/tasks/retry';
+      } else {
+        body = { goal: goal, files: csv('taskQueueFiles'), checks: csv('taskQueueChecks'), allow_test_edits: allowTestEdits };
+        if (prof) body.profile = prof;
+      }
       try {
-        const res = await fetch('/api/tasks', {
+        const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
         const data = await res.json();
         if (data.status === 'queued') {
-          goalEl.value = '';
-          showToast(`Queued ${data.task.id}`, 'ok');
+          if (retryId) {
+            setRetryFormMode(null);
+            showToast(`Queued retry ${data.task.id} of ${retryId}`, 'ok');
+          } else {
+            goalEl.value = '';
+            showToast(`Queued ${data.task.id}`, 'ok');
+          }
           pollTasks();
         } else {
           showToast(`Could not queue task: ${data.error || 'unknown error'}`, 'err');
@@ -2150,7 +2362,7 @@ DESKTOP_CLIENT_JS = r"""
     }
 
     function taskTone(status) {
-      const map = { queued: 'mute', running: 'amber', accepted: 'blue', failed: 'red', cancelled: 'mute' };
+      const map = { queued: 'mute', running: 'amber', accepted: 'blue', failed: 'red', rejected: 'red', cancelled: 'mute' };
       return map[status] || 'mute';
     }
 
@@ -2173,6 +2385,31 @@ DESKTOP_CLIENT_JS = r"""
       const files = (t.files && t.files.length) ? t.files.join(', ') : (t.file || '');
       document.getElementById('delegatedFiles').textContent = files || '—';
       document.getElementById('delegatedChecks').textContent = (t.checks && t.checks.join(', ')) || 'None declared';
+      const isTask = Boolean(activeTaskId && t.id === activeTaskId) || Object.hasOwn(t, 'stage') || Object.hasOwn(t, 'slot');
+      const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+      setText('delegatedStage', isTask ? taskStageText(t) : '—');
+      setText('delegatedBackend', isTask
+        ? `${t.backend || 'unknown'}${(t.profile || t.model_profile) ? ` (${t.profile || t.model_profile})` : ''}`
+        : '—');
+      setText('delegatedQueue', isTask
+        ? ([t.queue_position ? `queue #${t.queue_position}` : '', t.slot ? taskSlotText(t) : ''].filter(Boolean).join(' · ') || '—')
+        : '—');
+      const outcomeBits = [];
+      if (t.outcome) outcomeBits.push(`outcome ${t.outcome}`);
+      if (t.freshness) outcomeBits.push(`freshness ${t.freshness}`);
+      if (t.workspace_state) outcomeBits.push(`workspace ${t.workspace_state}`);
+      const taskResult = isTask ? (failureText(t) || t.summary || '') : '';
+      if (isTask && taskResult) outcomeBits.push(taskResult);
+      setText('delegatedOutcome', outcomeBits.join(' · ') || '—');
+      setText('delegatedPrevious', isTask && t.previous_attempt
+        ? `${t.previous_attempt.id || t.retry_of || 'previous'}: ${t.previous_attempt.status || 'unknown'}`
+          + `${failureText(t.previous_attempt) ? ` — ${failureText(t.previous_attempt)}` : ''}`
+          + ` · evidence: ${taskEvidenceText(t.previous_attempt)}`
+        : '—');
+      setText('delegatedTestEdits', t.test_edits
+        ? (Array.isArray(t.test_files) && t.test_files.length ? t.test_files.join(', ') : 'Allowed (none changed)')
+        : '—');
+      setText('delegatedRedacted', Number(t.redacted_secrets) > 0 ? String(Number(t.redacted_secrets)) : '—');
       document.getElementById('delegatedFileName').textContent = files || (t.patch ? 'patch.diff' : 'No patch file');
       const label = document.getElementById('delegatedProposalLabel');
       if (label) label.innerHTML = t.patch ? statsHtml(t.patch) : 'No patch';
@@ -2199,7 +2436,9 @@ DESKTOP_CLIENT_JS = r"""
       try {
         const res = await fetch('/api/tasks');
         if (!res.ok) return;
-        TASKS = (await res.json()).tasks || [];
+        const payload = await res.json();
+        TASKS = payload.tasks || [];
+        TASK_QUEUE = payload.queue || null;
         renderTaskQueue();
         if (activeTaskId) {
           const selected = TASKS.find(x => x.id === activeTaskId);
@@ -2217,6 +2456,18 @@ DESKTOP_CLIENT_JS = r"""
         badge.textContent = String(active);
         badge.classList.toggle('hidden', active === 0);
       }
+      const summary = document.getElementById('taskQueueSummary');
+      if (summary) {
+        const running = TASK_QUEUE
+          ? TASK_QUEUE.running
+          : ((TASKS.find(t => t.status === 'running') || {}).id || null);
+        const waiting = TASK_QUEUE && Array.isArray(TASK_QUEUE.queued)
+          ? TASK_QUEUE.queued.length
+          : TASKS.filter(t => t.status === 'queued').length;
+        summary.textContent = running
+          ? `Backend slot held by ${running} · ${waiting} waiting`
+          : `Backend slot free · ${waiting} waiting`;
+      }
       const list = document.getElementById('taskQueueList');
       if (!list) return;
       if (!TASKS.length) {
@@ -2227,10 +2478,13 @@ DESKTOP_CLIENT_JS = r"""
       const html = TASKS.map(t => {
         const isCurrent = t.id === activeTaskId;
         const errorText = failureText(t);
+        const terminal = t.status !== 'queued' && t.status !== 'running';
+        const isCancelling = t.status === 'running' && Boolean(t.cancelling);
+        const cancelLabel = t.status === 'queued' ? 'Cancel waiting' : (isCancelling ? 'Cancelling…' : 'Cancel running');
+        const taskId = escapeAttr(t.id);
         return `
-        <div class="task task--${escapeHtml(t.status)}${isCurrent ? ' galley-entry-current is-current' : ''}"
-             onclick="selectTaskById('${escapeHtml(t.id)}')"
-             onkeydown="if(event.key==='Enter')selectTaskById('${escapeHtml(t.id)}')"
+        <div class="task task--${escapeAttr(t.status)}${isCurrent ? ' galley-entry-current is-current' : ''}"
+             data-task-select="${taskId}"
              tabindex="0"
              role="button"
              aria-pressed="${isCurrent}">
@@ -2239,9 +2493,12 @@ DESKTOP_CLIENT_JS = r"""
             <span class="task-id num">${escapeHtml(t.id || '')} · ${taskDurationText(t)}</span>
           </div>
           <div class="task-goal">${escapeHtml(t.goal || '')}</div>
+          <div class="task-meta">${escapeHtml(taskObservationText(t))}</div>
+          ${previousAttemptHtml(t)}
           ${t.summary ? `<div class="task-summary">${escapeHtml(t.summary)}</div>` : ''}
+          ${Array.isArray(t.checks_results) && t.checks_results.length ? `<div class="task-meta">Evidence: ${escapeHtml(taskEvidenceText(t))}</div>` : ''}
           ${errorText && errorText !== t.summary ? `<div class="task-error">${escapeHtml(errorText)}</div>` : ''}
-          <div class="task-actions" onclick="event.stopPropagation()">${(t.status === 'queued' || t.status === 'running') ? `<button onclick="event.stopPropagation(); cancelQueuedTask('${t.id}')" class="btn">Cancel</button>` : ''}${(t.status === 'accepted' && t.patch && t.patch.trim()) ? `<button onclick="event.stopPropagation(); rollbackQueuedTask()" class="btn" ${t.id === lastAppliedId && rollbackAvailable ? '' : 'disabled'}>Rollback</button><button onclick="event.stopPropagation(); applyQueuedTask('${t.id}')" class="btn btn--pass" ${t.id === lastAppliedId && rollbackAvailable ? 'disabled' : ''}>Apply</button>` : ''}</div>
+          <div class="task-actions">${(t.status === 'queued' || t.status === 'running') ? `<button type="button" data-task-action="cancel" data-task-id="${taskId}" class="btn" ${isCancelling ? 'disabled' : ''}>${cancelLabel}</button>` : ''}${terminal ? `<button type="button" data-task-action="retry" data-task-id="${taskId}" class="btn" aria-label="${escapeAttr(`Retry task ${t.id}`)}">Retry</button>` : ''}${(t.status === 'accepted' && t.patch && t.patch.trim()) ? `<button type="button" data-task-action="rollback" class="btn" ${t.id === lastAppliedId && rollbackAvailable ? '' : 'disabled'}>Rollback</button><button type="button" data-task-action="apply" data-task-id="${taskId}" class="btn btn--pass" ${t.id === lastAppliedId && rollbackAvailable ? 'disabled' : ''}>Apply</button>` : ''}</div>
         </div>
       `}).join('');
       // Rebuild only when the markup changed: polling replacing the list under a pointer press swallows the click.
@@ -2250,6 +2507,38 @@ DESKTOP_CLIENT_JS = r"""
         renderedTaskQueueHtml = html;
       }
     }
+
+    function handleTaskQueueClick(event) {
+      const target = event && event.target;
+      if (!target || !target.closest) return;
+      const actionEl = target.closest('[data-task-action]');
+      if (actionEl) {
+        if (event.stopPropagation) event.stopPropagation();
+        const action = actionEl.dataset.taskAction;
+        const id = actionEl.dataset.taskId || '';
+        if (action === 'cancel') cancelQueuedTask(id);
+        else if (action === 'retry') startRetryTask(id);
+        else if (action === 'apply') applyQueuedTask(id);
+        else if (action === 'rollback') rollbackQueuedTask();
+        return;
+      }
+      const selectEl = target.closest('[data-task-select]');
+      if (selectEl) selectTaskById(selectEl.dataset.taskSelect || '');
+    }
+
+    function handleTaskQueueKeydown(event) {
+      if (!event || (event.key !== 'Enter' && event.key !== ' ')) return;
+      const target = event.target;
+      if (!target || !target.closest) return;
+      if (target.matches && target.matches('button, a, input, textarea, select')) return;
+      const selectEl = target.closest('[data-task-select]');
+      if (!selectEl) return;
+      event.preventDefault();
+      selectTaskById(selectEl.dataset.taskSelect || '');
+    }
+
+    document.addEventListener('click', handleTaskQueueClick);
+    document.addEventListener('keydown', handleTaskQueueKeydown);
 
     function refreshSelectedTask() {
       const t = TASKS.find(x => x.id === activeTaskId);
@@ -2282,7 +2571,15 @@ DESKTOP_CLIENT_JS = r"""
           body: JSON.stringify({ id: id })
         });
         const data = await res.json();
-        showToast(data.status === 'cancelling' ? `Cancelling ${id}…` : `Task ${data.status}: ${id}`);
+        if (data.status === 'cancelled') {
+          showToast(data.cancel_mode === 'queued'
+            ? `Removed ${id} from the queue (no backend slot was used)`
+            : `Task ${id} cancelled (backend slot released)`);
+        } else if (data.status === 'cancelling') {
+          showToast(`Cancel requested for ${id}; backend slot stays held until the task stops`);
+        } else {
+          showToast(`Task ${data.status}: ${data.error || id}`);
+        }
         pollTasks();
       } catch (e) {
         showToast('Error cancelling task', 'err');
@@ -2322,16 +2619,35 @@ DESKTOP_CLIENT_JS = r"""
         const res = await fetch('/api/apply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ patch: t.patch, files: t.files || [], checks: checks })
+          body: JSON.stringify({
+            patch: t.patch,
+            files: t.files || [],
+            checks: checks,
+            task_id: id,
+            allow_test_edits: Boolean(t.allow_test_edits),
+            test_files: Array.isArray(t.test_files_policy) ? t.test_files_policy : []
+          })
         });
         const data = await res.json();
         if (data.status === 'applied') {
           rollbackAvailable = true;
           lastAppliedId = id;
+          t.outcome = data.outcome || 'applied';
+          t.workspace_state = data.workspace_state || t.workspace_state || '';
+          t.test_edits = data.test_edits === true;
+          t.test_files = Array.isArray(data.test_files) ? data.test_files : [];
+          if (Number(data.redacted_secrets) > 0) t.redacted_secrets = Number(data.redacted_secrets);
           refreshSelectedTask();
           refreshApplyControls();
-          showToast(`Patch applied and verified (${id})`, 'ok');
+          showToast(`Patch ${t.outcome} and verified (${id})`, 'ok');
         } else {
+          if (data.outcome) t.outcome = data.outcome;
+          if (data.workspace_state) t.workspace_state = data.workspace_state;
+          if (data.test_edits !== undefined) t.test_edits = data.test_edits === true;
+          if (Array.isArray(data.test_files)) t.test_files = data.test_files;
+          if (Number(data.redacted_secrets) > 0) t.redacted_secrets = Number(data.redacted_secrets);
+          renderedTaskQueueHtml = null;
+          refreshApplyControls();
           showToast(`Apply issue: ${(data.error || data.status || 'failed').toString().slice(0, 140)}`, 'err');
         }
       } catch (e) {
@@ -2346,10 +2662,16 @@ DESKTOP_CLIENT_JS = r"""
         const res = await fetch('/api/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
         const data = await res.json();
         if (data.status === 'rolled_back') {
+          const restored = data.restored || [];
+          const appliedTask = TASKS.find(x => x.id === lastAppliedId);
+          if (appliedTask && restored.length) {
+            appliedTask.outcome = data.outcome || 'rolled_back';
+            appliedTask.workspace_state = data.workspace_state || 'original';
+          }
           rollbackAvailable = false;
           lastAppliedId = null;
-          const restored = (data.restored || []).length;
-          showToast(restored ? restoredText(data.restored) : 'Nothing to roll back', restored ? 'ok' : 'info');
+          showToast(restored.length ? restoredText(restored) : 'Nothing to roll back', restored.length ? 'ok' : 'info');
+          renderedTaskQueueHtml = null;
           refreshSelectedTask();
           refreshApplyControls();
         } else {

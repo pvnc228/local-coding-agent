@@ -12,6 +12,14 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
 
+from .prompt_boundary import (
+    DATA_BOUNDARY_INSTRUCTION,
+    UNTRUSTED_CLOSE,
+    UNTRUSTED_OPEN,
+    neutralize_untrusted,
+)
+from .redaction import redact_text
+
 
 class DiagnosticKind(str, Enum):
     JSON_SYNTAX_ERROR = "JSON_SYNTAX_ERROR"
@@ -267,16 +275,8 @@ def json_syntax_prescription(error: Optional[str] = None, *, lang: str = "ru") -
 
 def redact_check_output(text: str) -> str:
     """Bounded diagnostics, including credentials printed by a check."""
-    import os
-
-    text = str(text)[:128_000]
-    for name, value in os.environ.items():
-        if re.search(r'secret|token|password|credential|api.?key', name, re.I) and len(value) >= 6:
-            text = text.replace(value, '[REDACTED]')
-    text = re.sub(r'(?i)(bearer\s+)\S+', r'\1[REDACTED]', text)
-    text = re.sub(r'(?i)((?:[\w.-]*(?:secret|token|password|api[_-]?key)[\w.-]*)\s*[=:]\s*)[^\s,;]+',
-                  r'\1[REDACTED]', text)
-    return text
+    masked, _ = redact_text(str(text)[:128_000])
+    return masked
 
 
 def test_failure_prescription(checks: Sequence[Mapping[str, Any]], files: Sequence[str],
@@ -309,13 +309,21 @@ def test_failure_prescription(checks: Sequence[Mapping[str, Any]], files: Sequen
             selected = list(dict.fromkeys(diagnostics))
         lines.append(f"exit_code={check.get('exit_code')}; timeout={bool(check.get('timeout'))}")
         lines.extend(selected[:12] if selected else [line[:350] for line in raw_lines[-8:]])
-    payload = {'error': 'TEST_CHECK_FAILED', 'issues': lines,
-               'instruction': 'Fix the code using this observed failure. Return a complete replacement patch against the ORIGINAL files. Do not change tests.'}
+    lines = [neutralize_untrusted(line) for line in lines]
+    payload = {
+        'error': 'TEST_CHECK_FAILED',
+        'issues': [UNTRUSTED_OPEN, *lines, UNTRUSTED_CLOSE],
+        'instruction': (
+            'Fix the code using this observed failure. Return a complete replacement patch '
+            'against the ORIGINAL files. Do not change tests. ' + DATA_BOUNDARY_INSTRUCTION
+        ),
+    }
     while len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) > max_bytes and lines:
         if len(lines[-1]) > 80:
             lines[-1] = lines[-1][:-80]
         else:
             lines.pop()
+        payload['issues'] = [UNTRUSTED_OPEN, *lines, UNTRUSTED_CLOSE]
     return payload
 
 

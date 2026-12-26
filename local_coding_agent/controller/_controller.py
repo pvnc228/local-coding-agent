@@ -11,15 +11,23 @@ from typing import Any
 from ..atomizer import TaskBudget, preflight
 from ..context_manager import compact_tool_exchanges, focus_large_read
 from ..prescriptions import json_syntax_prescription, prescribe_all, tool_policy_prescription, test_failure_prescription
+from ..prompt_boundary import (
+    DATA_BOUNDARY_INSTRUCTION,
+    mark_error_fields,
+    mark_tool_result,
+    wrap_untrusted,
+)
+from ..redaction import redact_data, redact_json_text, redact_result
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
 from ..ollama_adapter import classify_backend_error
 from ..semantic_linter import lint_patch_in_memory
 from ..task import TaskEnvelope
+from ..test_policy import annotate_test_edits, check_target_issues, test_edit_issues
 from ..tool_call_parser import extract_tool_calls
 from ..validators import validate_candidate
 from ._constants import SYSTEM_CONTRACT, TOOL_DEFINITIONS, ModelClient
 from ._post_apply import files_snapshot, run_post_apply_checks, mediated_apply
-from ._scratch import verify_in_scratch, check_target_issues
+from ._scratch import verify_in_scratch
 
 
 # Backend rejection when the prompt exceeds the model's context window
@@ -217,6 +225,16 @@ class Controller:
         self.cancel_event = cancel_event
         self.system_contract = system_contract or SYSTEM_CONTRACT
         self.blocked_tools = set(blocked_tools or ())
+        self._secrets_redacted = 0
+        self._redacted_message_ids: dict[int, dict[str, Any]] = {}
+
+    def _finalize_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        finalized, count = redact_result(result)
+        self._secrets_redacted += count
+        finalized.setdefault("test_edits", False)
+        finalized.setdefault("test_files", [])
+        finalized["redacted_secrets"] = self._secrets_redacted
+        return finalized
 
     def run(
         self,
@@ -227,22 +245,35 @@ class Controller:
         apply: bool = False,
     ) -> dict[str, Any]:
         audit: list[dict[str, Any]] = [{"event": "task_received", "task_id": task.id}]
+        self._secrets_redacted = 0
+        self._redacted_message_ids = {}
         try:
             report = preflight(task, self.preflight_budget)
             if not report.accepted:
                 if completion_event is not None:
                     completion_event.set()
-                return self._failure(
-                    "failed",
-                    "preflight_rejected",
-                    report.reason or "preflight_rejected",
-                    audit,
+                return self._finalize_result(
+                    self._failure(
+                        "failed",
+                        "preflight_rejected",
+                        report.reason or "preflight_rejected",
+                        audit,
+                    )
                 )
+            before_redaction = self._secrets_redacted
             messages = self._initial_messages(task)
+            if self._secrets_redacted > before_redaction:
+                audit.append({
+                    "event": "secrets_redacted",
+                    "scope": "initial_context",
+                    "count": self._secrets_redacted - before_redaction,
+                })
         except ValueError as error:
             if completion_event is not None:
                 completion_event.set()
-            return self._failure("needs_context", "context_limit", str(error), audit)
+            return self._finalize_result(
+                self._failure("needs_context", "context_limit", str(error), audit)
+            )
 
         executor: ThreadPoolExecutor | None = None
         try:
@@ -281,6 +312,7 @@ class Controller:
                 audit,
                 apply=apply,
             )
+            result = self._finalize_result(result)
             result['model_calls'] = sum(e.get('event') == 'model_request' for e in audit)
             counts = [e.get('eval_tokens') for e in audit if e.get('event') == 'model_response']
             result['eval_count'] = sum(counts) if counts and all(type(n) is int for n in counts) else None
@@ -304,6 +336,73 @@ class Controller:
             executor.shutdown(wait=True)
         finally:
             completion_event.set()
+
+    def _redact_outbound_messages(
+        self, messages: list[dict[str, Any]], audit: list[dict[str, Any]], turn: int
+    ) -> None:
+        total = 0
+        present = {id(message): message for message in messages if isinstance(message, dict)}
+        # Hold references while deciding what was already redacted so a freed
+        # dict cannot hand its id to a new message after compaction.
+        self._redacted_message_ids = {
+            key: value
+            for key, value in self._redacted_message_ids.items()
+            if present.get(key) is value
+        }
+        patch_keys = frozenset({"patch", "edits", "last_patch", "resolved_patch"})
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            message_id = id(message)
+            if self._redacted_message_ids.get(message_id) is message:
+                continue
+            self._redacted_message_ids[message_id] = message
+            content = message.get("content")
+            if isinstance(content, str):
+                redacted, count = redact_json_text(content, preserve_keys=patch_keys)
+                if count:
+                    message["content"] = redacted
+                    total += count
+            if message.get("tool_calls"):
+                redacted_calls, count = redact_data(
+                    message["tool_calls"], preserve_keys=patch_keys
+                )
+                if count:
+                    message["tool_calls"] = redacted_calls
+                    total += count
+        if total:
+            self._secrets_redacted += total
+            audit.append({
+                "event": "secrets_redacted",
+                "scope": "model_context",
+                "turn": turn,
+                "count": total,
+            })
+
+    def _render_tool_content(
+        self,
+        name: str,
+        payload: Any,
+        audit: list[dict[str, Any]],
+        turn: int,
+        *,
+        mark_data: bool = False,
+    ) -> str:
+        if mark_data:
+            payload = mark_tool_result(name, payload)
+        payload = mark_error_fields(payload)
+        preserve = frozenset({"patch", "edits"}) if name == "propose_patch" else frozenset()
+        display, count = redact_data(payload, preserve_keys=preserve)
+        if count:
+            self._secrets_redacted += count
+            audit.append({
+                "event": "secrets_redacted",
+                "scope": "tool_result",
+                "name": name,
+                "turn": turn,
+                "count": count,
+            })
+        return json.dumps(display, ensure_ascii=False)
 
     def _call_model(
         self,
@@ -414,6 +513,7 @@ class Controller:
                             "schema": _FINAL_RESULT_SCHEMA,
                         },
                     }
+                self._redact_outbound_messages(messages, audit, turn)
                 future = executor.submit(self._call_model, messages, menu, response_format)
                 while True:
                     try:
@@ -646,7 +746,9 @@ class Controller:
                         tool_message: dict[str, Any] = {
                             "role": "tool",
                             "tool_name": name,
-                            "content": json.dumps(result, ensure_ascii=False),
+                            "content": self._render_tool_content(
+                                name, result, audit, turn, mark_data=not duplicate_skipped
+                            ),
                         }
                         if call_id is not None:
                             tool_message["tool_call_id"] = call_id
@@ -658,7 +760,7 @@ class Controller:
                         tool_message = {
                             "role": "tool",
                             "tool_name": name,
-                            "content": json.dumps(tool_payload, ensure_ascii=False),
+                            "content": self._render_tool_content(name, tool_payload, audit, turn),
                         }
                         if call_id is not None:
                             tool_message["tool_call_id"] = call_id
@@ -691,7 +793,9 @@ class Controller:
                         tool_message: dict[str, Any] = {
                             "role": "tool",
                             "tool_name": name or "unknown",
-                            "content": json.dumps(tool_payload, ensure_ascii=False),
+                            "content": self._render_tool_content(
+                                name or "unknown", tool_payload, audit, turn
+                            ),
                         }
                         if call_id is not None:
                             tool_message["tool_call_id"] = call_id
@@ -847,14 +951,18 @@ class Controller:
                 result["patch"] = report.resolved_patch
                 result.pop("edits", None)
 
+            annotate_test_edits(result, task, report.changed_files)
             # Explicit check targets are fixtures, even if a host accidentally
             # put one in task.files. Do not let a proposal repair its own judge.
-            protected_issues = check_target_issues(task, report.changed_files)
-            if protected_issues:
-                report_issues = [*report.issues, *protected_issues]
+            policy_issues = [
+                *check_target_issues(task, report.changed_files),
+                *test_edit_issues(task, report.changed_files),
+            ]
+            if policy_issues:
+                report_issues = [*report.issues, *policy_issues]
                 result['validation']['issues'] = report_issues
                 result['validation']['valid'] = False
-                lint_issues.append(report_issues[-1])
+                lint_issues.extend(policy_issues)
 
             if not report.valid or lint_issues:
                 last_invalid_candidate = dict(result)
@@ -995,10 +1103,12 @@ class Controller:
                 observed_checks=observed_checks,
                 workspace_root=self.workspace_root,
             )
+            annotate_test_edits(candidate, task, report.changed_files)
             # Same semantic lint gate as the in-loop path: a salvaged patch
             # must never be accepted with syntax errors.
             salvage_lint_issues: list[str] = []
             salvage_lint_issues.extend(check_target_issues(task, report.changed_files))
+            salvage_lint_issues.extend(test_edit_issues(task, report.changed_files))
             if report.valid and isinstance(candidate.get("patch"), str) and candidate["patch"].strip():
                 salvage_lint = lint_patch_in_memory(str(self.workspace_root), candidate["patch"])
                 if not salvage_lint.valid:
@@ -1119,12 +1229,16 @@ class Controller:
         if report.resolved_patch:
             candidate["patch"] = report.resolved_patch
             candidate.pop("edits", None)
-        protected_issues = check_target_issues(task, report.changed_files)
-        if protected_issues:
-            report_issues = [*report.issues, *protected_issues]
+        annotate_test_edits(candidate, task, report.changed_files)
+        policy_issues = [
+            *check_target_issues(task, report.changed_files),
+            *test_edit_issues(task, report.changed_files),
+        ]
+        if policy_issues:
+            report_issues = [*report.issues, *policy_issues]
             candidate["validation"]["issues"] = report_issues
             candidate["validation"]["valid"] = False
-            lint_issues.append(report_issues[-1])
+            lint_issues.extend(policy_issues)
         if not report.valid or lint_issues:
             return None
         candidate["status"] = "accepted"
@@ -1243,10 +1357,11 @@ class Controller:
             "id": task.id,
             "goal": task.goal,
             "files": list(task.files),
-            "context": task.context,
+            "context": wrap_untrusted(task.context) if task.context else "",
             "constraints": list(task.constraints),
             "checks": list(task.checks),
             "acceptance": list(task.acceptance),
+            "data_boundary": DATA_BOUNDARY_INSTRUCTION,
             "limits": {
                 "max_same_call": self.max_same_call,
                 "max_tool_result_bytes": self.max_tool_result_bytes,
@@ -1255,6 +1370,8 @@ class Controller:
                 **({"max_turns": self.max_turns} if self.max_turns is not None else {}),
             },
         }
+        payload, redacted = redact_data(payload)
+        self._secrets_redacted += redacted
         content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if len(content.encode("utf-8")) > self.max_context_bytes:
             raise ValueError(f"task context exceeds max_context_bytes={self.max_context_bytes}")
@@ -1451,6 +1568,8 @@ class Controller:
                     "constraints": list(task.constraints),
                     "checks": list(task.checks),
                     "acceptance": list(task.acceptance),
+                    "allow_test_edits": task.allow_test_edits,
+                    "test_files": list(task.test_files),
                 },
                 "attempts": list(attempts),
                 "viewed_files": sorted(viewed_files),

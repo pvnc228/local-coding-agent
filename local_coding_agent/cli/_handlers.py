@@ -14,8 +14,9 @@ from ..calibration import calibrate_for_model
 from ..controller import Controller, mediated_apply
 from ..delegator import BY_FILES, PER_FILE
 from ..memory import ModelMemoryManager
-from ..ollama_adapter import BACKEND_OFFLINE_HINT, OllamaError, build_client, classify_backend_error
+from ..ollama_adapter import OllamaError, backend_error_payload, build_client, diagnostic_hint
 from ..profiles import get_profile, list_profiles
+from ..redaction import redact_result
 from ..stats import append_stats, default_stats_path
 from ..task import TaskEnvelope
 from ..quality import run_quality
@@ -23,16 +24,38 @@ from ..controller._scratch import verify_in_scratch
 
 from ._input import load_task_input
 
-_BACKEND_HINTS = {
-    "backend_offline": BACKEND_OFFLINE_HINT,
-    "backend_error": "The model backend returned an error. Check backend logs or verify the model is installed (`ollama list`).",
-}
+
+def _apply_cli_test_policy(task: TaskEnvelope, args: argparse.Namespace) -> TaskEnvelope:
+    """Merge CLI --allow-test-edits/--test-file overrides into a loaded task."""
+    from dataclasses import replace
+
+    updates: dict[str, Any] = {}
+    allow_test_edits = getattr(args, "allow_test_edits", None)
+    if allow_test_edits is True:
+        updates["allow_test_edits"] = True
+    extra_test_files = tuple(getattr(args, "test_files", None) or ())
+    if extra_test_files:
+        updates["test_files"] = tuple(dict.fromkeys((*task.test_files, *extra_test_files)))
+    if not updates:
+        return task
+    return replace(task, **updates)
+
+
+def _normalize_cli_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Preserve controller fields, redact output and fill stable defaults."""
+    redacted_result, redacted = redact_result(dict(result))
+    if redacted:
+        redacted_result["redacted_secrets"] = int(redacted_result.get("redacted_secrets", 0)) + redacted
+    redacted_result.setdefault("test_edits", False)
+    redacted_result.setdefault("test_files", [])
+    redacted_result.setdefault("redacted_secrets", 0)
+    return redacted_result
 
 
 def _annotate_backend_error(result: dict) -> None:
     error = result.get("error")
     if isinstance(error, dict):
-        hint = _BACKEND_HINTS.get(error.get("kind"))
+        hint = diagnostic_hint(error.get("kind"))
         if hint:
             error["hint"] = hint
 
@@ -57,6 +80,7 @@ def _handle_delegate(args: argparse.Namespace) -> int:
     started_ns = time.monotonic_ns()
     try:
         task = load_task_input(args.task, getattr(args, "task_file", None))
+        task = _apply_cli_test_policy(task, args)
         if getattr(args, 'num_predict', None) is not None and args.num_predict <= 0:
             raise ValueError('num-predict must be positive')
         repair_rounds = getattr(args, 'repair_rounds', 2)
@@ -154,23 +178,11 @@ def _handle_delegate(args: argparse.Namespace) -> int:
                 result.update({key: value for key, value in applied.items() if key != 'risks'})
                 result.setdefault('risks', []).extend(applied.get('risks', []))
     except OllamaError as error:
-        # Normalize to the same vocabulary the controller model boundary uses.
-        kind = {
-            "offline": "backend_offline",
-            "server_error": "backend_error",
-        }.get(classify_backend_error(error) or "", "backend_error")
-        payload: dict[str, Any] = {
-            "status": "failed",
-            "error": {
-                "kind": kind,
-                "message": str(error),
-            },
-        }
-        if kind == "offline":
-            payload["error"]["hint"] = BACKEND_OFFLINE_HINT
+        # Normalize to the shared diagnosis vocabulary used by doctor/MCP verify.
+        payload = backend_error_payload(error)
         append_stats(
             default_stats_path(),
-            {"status": "failed", "error": {"kind": kind}},
+            {"status": "failed", "error": {"kind": payload["error"]["kind"]}},
             model=getattr(args, "model", None) or args.profile,
         )
         print(json.dumps(payload, ensure_ascii=True, indent=2))
@@ -178,6 +190,7 @@ def _handle_delegate(args: argparse.Namespace) -> int:
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         print(json.dumps({"status": "failed", "error": {"kind": "input", "message": str(error)}}, ensure_ascii=True, indent=2))
         return 1
+    result = _normalize_cli_result(result)
     append_stats(
         default_stats_path(),
         result,
@@ -343,12 +356,14 @@ def _handle_apply(args: argparse.Namespace) -> int:
             goal="apply reviewed patch",
             files=tuple(args.files),
             checks=tuple(args.checks),
+            allow_test_edits=bool(getattr(args, "allow_test_edits", False)),
+            test_files=tuple(getattr(args, "test_files", None) or ()),
         )
     except ValueError as error:
         res = {"status": "rejected", "error": {"kind": "apply_policy", "message": str(error)}, "applied": False}
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 1
 
-    result = mediated_apply(workspace, patch, task)
+    result = _normalize_cli_result(mediated_apply(workspace, patch, task))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("applied") is True else 1

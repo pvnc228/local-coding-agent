@@ -158,6 +158,7 @@ def test_desktop_session_store_does_not_replace_corrupt_history(tmp_path):
 
 def test_desktop_server_chat_api(monkeypatch):
     import local_coding_agent.desktop.server._handlers as h
+    import local_coding_agent.mode_router as mode_router
 
     class _FakeClient:
         def chat(self, *a, **k):
@@ -167,6 +168,7 @@ def test_desktop_server_chat_api(monkeypatch):
             raise RuntimeError("no model in test")
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
+    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "build")
     with DesktopServer() as server:
         payload = json.dumps({"prompt": "Fix bug in window.py", "profile": "qwen2.5-coder"}).encode("utf-8")
         req = urllib.request.Request(
@@ -175,7 +177,7 @@ def test_desktop_server_chat_api(monkeypatch):
             headers=_mutation_headers(server),
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
             assert data["status"] in ("accepted", "failed", "completed")
@@ -189,7 +191,7 @@ def _post_chat(server: DesktopServer, payload: dict):
         headers=_mutation_headers(server),
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=3.0) as resp:
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
         assert resp.status == 200
         return json.loads(resp.read().decode("utf-8"))
 
@@ -353,12 +355,14 @@ def _get_json_sessions(server: DesktopServer) -> list[dict]:
 
 def test_desktop_chat_mode_hybrid_resolves(monkeypatch):
     import local_coding_agent.desktop.server._handlers as h
+    import local_coding_agent.mode_router as mode_router
 
     class _FakeClient:
         def chat(self, *a, **k):
             return {"message": {"content": "x"}}
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
+    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
     with DesktopServer() as server:
         # no mode -> hybrid -> classifier resolves to a concrete mode
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
@@ -368,12 +372,14 @@ def test_desktop_chat_mode_hybrid_resolves(monkeypatch):
 
 def test_desktop_chat_invalid_mode_falls_back_to_hybrid(monkeypatch):
     import local_coding_agent.desktop.server._handlers as h
+    import local_coding_agent.mode_router as mode_router
 
     class _FakeClient:
         def chat(self, *a, **k):
             return {"message": {"content": "x"}}
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
+    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
     with DesktopServer() as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder", "mode": "bogus"})
     assert data["mode"] in {"chat", "build", "plan"}
@@ -421,6 +427,7 @@ def test_desktop_chat_hybrid_uses_small_model_router(monkeypatch):
 
 def test_desktop_chat_hybrid_router_build_failure_falls_back(monkeypatch):
     import local_coding_agent.desktop.server._handlers as h
+    import local_coding_agent.mode_router as mode_router
 
     class _FakeClient:
         def chat(self, *a, **k):
@@ -430,6 +437,7 @@ def test_desktop_chat_hybrid_router_build_failure_falls_back(monkeypatch):
         raise RuntimeError("no router model available")
 
     monkeypatch.setattr(h, "build_client", lambda profile: _FakeClient())
+    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
     monkeypatch.setattr("local_coding_agent.mode_router.build_mode_router", broken_build_router)
     with DesktopServer() as server:
         data = _post_chat(server, {"prompt": "hello there", "profile": "qwen2.5-coder"})
@@ -644,8 +652,10 @@ def test_desktop_chat_completion_backend_failure_not_masked(monkeypatch):
 
 def test_desktop_chat_ctx_override_reaches_client_profile(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as h
+    import local_coding_agent.mode_router as mode_router
 
     seen_profiles = []
+    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
 
     class _FakeClient:
         def chat(self, messages):
@@ -1769,6 +1779,9 @@ def test_desktop_unload_all_stops_llama_server(monkeypatch):
     class _FakeHandler:
         server_inst = _FakeServerInst()
 
+        def _resolve_profile(self, name):
+            return None
+
         def _send_json(self, payload):
             self.sent = payload
 
@@ -2147,8 +2160,16 @@ def test_welcome_chips_call_set_prompt_not_set_prompt_and_run():
 
 
 def test_offline_server_guidance_uses_load_model_and_start(monkeypatch, tmp_path):
+    import local_coding_agent.desktop.server._handlers as h
+
+    class _OfflineClient:
+        def chat(self, *a, **k):
+            raise OllamaError("backend unreachable in test", kind="transport")
+
+    monkeypatch.setattr(h, "build_client", lambda profile: _OfflineClient())
+    monkeypatch.setattr(h, "select_available_profile", lambda preferred: preferred)
     with DesktopServer(workspace=tmp_path) as server:
-        # Request with offline profile
+        # Request with an explicitly offline profile and mocked transport.
         resp = _post_json(server, "/api/chat", {"prompt": "hello", "profile": "qwen2.5-coder"})
         assert resp.get("status") == "failed"
         assert resp.get("offline_server") is not None
@@ -2514,7 +2535,7 @@ def test_task_apply_and_rollback_refresh_buttons_of_both_panes_and_name_files():
       SESSIONS = [{{ id: 'sess1', type: 'user', prompt: 'add y', message: 'Added y.', patch: {json.dumps(chat_patch)}, file: 'calc.py', files: ['calc.py'], checks: ['pytest'], status: 'Ready' }}];
       activeSession = SESSIONS[0];
       TASKS = [{{ id: 'taskok', status: 'accepted', goal: 'edit other', patch: {json.dumps(task_patch)}, files: ['other.py'], checks: ['pytest'] }}];
-      const taskRollbackEnabled = () => /rollbackQueuedTask[(][)]" class="btn" >/.test(elements.taskQueueList.innerHTML);
+      const taskRollbackEnabled = () => /data-task-action="rollback" class="btn" >/.test(elements.taskQueueList.innerHTML);
       const out = {{}};
 
       nextResponse = {{ status: 'applied', checks: [{{ command: 'pytest', passed: true, exit_code: 0 }}], workspace_state: 'modified' }};

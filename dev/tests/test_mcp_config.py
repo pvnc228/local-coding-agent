@@ -387,5 +387,100 @@ class TestMcpConfig(unittest.TestCase):
             self.assertIn("serve-mcp", saved["mcp"]["local-coding-agent"]["command"])
 
 
+    def test_integrate_mcp_config_reads_jsonc_comments_and_trailing_commas(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "opencode.jsonc"
+            cfg_file.write_text(
+                '{\n'
+                '  // inline configuration comment\n'
+                '  "theme": "dark", /* block comment\n'
+                '     spanning lines */\n'
+                '  "mcp": {\n'
+                '    "existing-server": {\n'
+                '      "type": "local",\n'
+                '      "command": ["node", "server.js"],\n'
+                '      "note": "keep // and ,} inside strings",\n'
+                '    },\n'
+                '  },\n'
+                '} // trailing comment\n',
+                encoding="utf-8",
+            )
+
+            res = integrate_mcp_config(
+                client="opencode",
+                workspace=tmpdir,
+                profile="qwen3-8b-q6k",
+                target_path=cfg_file,
+                dry_run=False,
+            )
+
+            self.assertTrue(res["written"])
+            saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["theme"], "dark")
+            self.assertIn("existing-server", saved["mcp"])
+            self.assertEqual(saved["mcp"]["existing-server"]["note"], "keep // and ,} inside strings")
+            self.assertIn("local-coding-agent", saved["mcp"])
+
+    def test_integrate_mcp_config_rejects_unterminated_jsonc_block_comment(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "opencode.jsonc"
+            original = b'{"mcp": {"existing": {"command": ["node"]}}} /* never closed'
+            cfg_file.write_bytes(original)
+
+            res = integrate_mcp_config(
+                client="opencode",
+                workspace=tmpdir,
+                target_path=cfg_file,
+                dry_run=False,
+            )
+
+            self.assertFalse(res["written"])
+            self.assertEqual(res["status"], "failed")
+            self.assertIn("unterminated", res["error"].lower())
+            self.assertEqual(cfg_file.read_bytes(), original)
+
+    def test_generate_mcp_config_dict_includes_provider_and_model_alias(self):
+        conf = generate_mcp_config_dict(
+            workspace="c:/workspace",
+            profile="gemma4-e4b-128k",
+            endpoint="http://127.0.0.1:8080",
+            provider="openai",
+            model_alias="Demo-Q4_K_M",
+            client="claude",
+        )
+        args = conf["mcpServers"]["local-coding-agent"]["args"]
+        self.assertIn("--provider", args)
+        self.assertIn("openai", args)
+        self.assertIn("--model-alias", args)
+        self.assertIn("Demo-Q4_K_M", args)
+
+    def test_resolve_mcp_backend_validates_selection(self):
+        from local_coding_agent.mcp_config import resolve_mcp_backend
+
+        selection = resolve_mcp_backend(
+            "qwen3-8b-q6k",
+            provider="openai",
+            model_alias="served-alias",
+            endpoint="http://127.0.0.1:8080/",
+        )
+        self.assertEqual(selection["provider"], "openai")
+        self.assertEqual(selection["model_alias"], "served-alias")
+        self.assertEqual(selection["endpoint"], "http://127.0.0.1:8080")
+        self.assertTrue(selection["provider_explicit"])
+        self.assertTrue(selection["alias_explicit"])
+        self.assertTrue(selection["endpoint_explicit"])
+
+        switched = resolve_mcp_backend("qwen3-8b-q6k", provider="openai")
+        self.assertEqual(switched["endpoint"], "http://127.0.0.1:8080")
+        self.assertIsNone(switched["model_alias"])
+
+        with self.assertRaises(ValueError):
+            resolve_mcp_backend("not-a-profile")
+        with self.assertRaises(ValueError):
+            resolve_mcp_backend("qwen3-8b-q6k", endpoint="not-a-url")
+        with self.assertRaises(ValueError):
+            resolve_mcp_backend("qwen3-8b-q6k", model_alias="   ")
+
+
 if __name__ == "__main__":
     unittest.main()

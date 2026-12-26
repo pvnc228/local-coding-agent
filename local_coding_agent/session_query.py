@@ -29,6 +29,7 @@ from local_coding_agent.session_events import (
     UserPromptEvent,
     event_from_dict,
     event_to_dict,
+    redact_event,
 )
 
 
@@ -140,6 +141,7 @@ class SessionQueryEngine:
 
     def index_event(self, event: SessionEvent, commit: bool = True) -> None:
         """Index a single session event into FTS5 and raw tables, updating session metadata."""
+        event, _ = redact_event(event)
         with self._lock:
             cur = self._conn.cursor()
 

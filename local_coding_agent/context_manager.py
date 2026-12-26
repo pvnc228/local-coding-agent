@@ -10,6 +10,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .prompt_boundary import (
+    DATA_BOUNDARY_INSTRUCTION,
+    mark_error_fields,
+    mark_tool_result,
+    wrap_untrusted,
+)
+from .redaction import redact_data
 from .task import TaskEnvelope
 
 
@@ -101,13 +108,15 @@ class ContextAssembler:
             "id": task.id,
             "goal": task.goal,
             "files": list(task.files),
-            "context": task.context,
+            "context": wrap_untrusted(task.context) if task.context else "",
             "constraints": list(task.constraints),
             "checks": list(task.checks),
             "acceptance": list(task.acceptance),
+            "data_boundary": DATA_BOUNDARY_INSTRUCTION,
         }
         if limits:
             envelope_payload["limits"] = limits
+        envelope_payload, _ = redact_data(envelope_payload)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_contract},
@@ -119,7 +128,7 @@ class ContextAssembler:
 
         if state.latest_tool_name and state.latest_tool_result is not None:
             # Synthetic pairing compliant with OpenAI / Ollama tool calling
-            tool_args = state.latest_tool_arguments or {}
+            tool_args, _ = redact_data(state.latest_tool_arguments or {})
             assistant_tool_call = {
                 "id": state.latest_tool_call_id or "call_0",
                 "type": "function",
@@ -128,10 +137,16 @@ class ContextAssembler:
                     "arguments": json.dumps(tool_args, ensure_ascii=False),
                 },
             }
+            tool_result = mark_error_fields(
+                mark_tool_result(state.latest_tool_name, state.latest_tool_result)
+            )
+            tool_result, _ = redact_data(
+                tool_result, preserve_keys=frozenset({"patch", "edits"})
+            )
             tool_res_message: dict[str, Any] = {
                 "role": "tool",
                 "tool_name": state.latest_tool_name,
-                "content": json.dumps(state.latest_tool_result, ensure_ascii=False),
+                "content": json.dumps(tool_result, ensure_ascii=False),
             }
             if state.latest_tool_call_id:
                 tool_res_message["tool_call_id"] = state.latest_tool_call_id

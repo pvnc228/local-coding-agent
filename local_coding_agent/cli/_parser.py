@@ -95,6 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
     del_p.add_argument('--num-predict', type=int, help='Override generation-token budget before the bounded thinking multiplier')
     del_p.add_argument('--think', action=argparse.BooleanOptionalAction, default=None, help='Opt in/out of thinking; omitted inherits profile')
     del_p.add_argument("--speculative-drafts", type=int, default=1, help="Number of concurrent speculative drafts to race")
+    del_p.add_argument("--allow-test-edits", action="store_true", default=None, help="Opt in to test file edits (default: reject test edits unless the task sets allow_test_edits; requires an independent check)")
+    del_p.add_argument("--test-file", action="append", dest="test_files", default=None, metavar="PATH", help="Additional workspace-relative test path, directory (must end with '/', e.g. tests/) or glob (repeatable; classified as test files)")
     del_p.add_argument("--apply", action="store_true", help="Apply accepted patch directly with auto-rollback")
     del_p.add_argument("--json", action="store_true", help="Ensure JSON output")
 
@@ -162,11 +164,15 @@ def build_parser() -> argparse.ArgumentParser:
     app_p.add_argument("--workspace", type=Path, default=Path.cwd(), help="Target workspace path")
     app_p.add_argument("--file", action="append", dest="files", default=[], help="Declared file scope (repeatable; the patch must touch only these files)")
     app_p.add_argument("--check", action="append", dest="checks", default=[], help="Targeted check command(s) to verify")
+    app_p.add_argument("--allow-test-edits", action="store_true", default=False, help="Opt in to applying a patch that changes test files (requires an independent check)")
+    app_p.add_argument("--test-file", action="append", dest="test_files", default=None, metavar="PATH", help="Workspace-relative test path, directory (must end with '/', e.g. tests/) or glob classified as a test file (repeatable)")
     app_p.add_argument("--json", action="store_true", help="Output result in JSON format")
 
     # 8. doctor
     doc_p = subparsers.add_parser("doctor", help="Run system diagnostics and model recommendations")
-    doc_p.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Ollama endpoint to check")
+    doc_p.add_argument("--endpoint", default=None, help="Model backend endpoint to check (default: profile endpoint or Ollama 127.0.0.1:11434)")
+    doc_p.add_argument("--profile", default=None, choices=list_profiles(), help="Check this profile's provider, endpoint, model alias and (with --probe-tools) native tool call")
+    doc_p.add_argument("--probe-tools", action="store_true", help="Send one minimal tool-enabled request to check native tool-call support")
     doc_p.add_argument("--fix", action="store_true", help="Auto-remediate missing MCP configs, Agent Skills, and setup")
     doc_p.add_argument("--dry-run", action="store_true", help="Preview remediation actions without writing")
     doc_p.add_argument("--json", action="store_true", help="Output diagnostic report in JSON format")
@@ -193,9 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_p.add_argument("--all", action="store_const", const="all", dest="client", help="Configure all detected IDE environments")
     mcp_p.add_argument("--workspace", default=".", help="Workspace path for the MCP server")
     mcp_p.add_argument("--profile", default="qwen3-8b-q6k", help="Default profile for MCP delegation")
+    mcp_p.add_argument("--endpoint", default=None, help="Backend endpoint for the MCP server (default: profile endpoint)")
+    mcp_p.add_argument("--provider", choices=["ollama", "openai"], default=None, help="Backend provider override (llama.cpp uses openai)")
+    mcp_p.add_argument("--model-alias", default=None, help="Model/alias served by the backend (e.g. llama-server --alias value)")
+    mcp_p.add_argument("--gguf", type=Path, default=None, help="Select a local .gguf file; uses provider openai and derives the alias from its stem")
     mcp_p.add_argument("--dry-run", action="store_true", help="Print config without writing to disk")
     mcp_p.add_argument("--write", action="store_true", help="Write/merge directly to client configuration file")
     mcp_p.add_argument("--path", type=Path, help="Explicit configuration file path")
+    mcp_p.add_argument("--verify", action="store_true", help="Launch the configured MCP server and verify initialize, tools/list and backend alias")
+    mcp_p.add_argument("--json", action="store_true", help="Output MCP verification or integration result as JSON")
 
     # 10. init-skill (skill)
     skill_p = subparsers.add_parser("init-skill", aliases=["skill"], help="Export or install Agent Skill to agent directories")
@@ -229,7 +241,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve_mcp_p.add_argument("--workspace", default=".")
     serve_mcp_p.add_argument("--enable-tasks", action="store_true", help="Mount Tasks extension and apply_proposal")
     serve_mcp_p.add_argument("--profile", help="Default model profile")
-    serve_mcp_p.add_argument("--endpoint", help="Ollama API endpoint")
+    serve_mcp_p.add_argument("--endpoint", help="Ollama/OpenAI-compatible API endpoint")
+    serve_mcp_p.add_argument("--provider", choices=["ollama", "openai"], help="Override the profile backend provider")
+    serve_mcp_p.add_argument("--model-alias", help="Override the profile model name/alias served by the backend")
 
     # 13. monitor
     mon_p = subparsers.add_parser("monitor", help="Start the live HTTP monitoring dashboard")

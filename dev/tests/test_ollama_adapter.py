@@ -470,5 +470,68 @@ class OllamaClientTests(unittest.TestCase):
         self.assertNotEqual(timeout, 7)
 
 
+    def test_diagnostic_classifier_covers_runtime_endpoint_alias_and_protocol(self):
+        from local_coding_agent.ollama_adapter import (
+            BACKEND_OFFLINE_HINT,
+            classify_diagnostic_error,
+            classify_missing_alias,
+            classify_model_response,
+            model_alias_served,
+        )
+
+        profile = ModelProfile(
+            name="openai-profile",
+            model="alias-x",
+            endpoint="http://127.0.0.1:8080",
+            provider="openai",
+        )
+        offline = classify_diagnostic_error(OllamaError("connection refused", kind="transport"), profile=profile)
+        self.assertEqual(offline["kind"], "backend_offline")
+        self.assertEqual(offline["hint"], BACKEND_OFFLINE_HINT)
+        self.assertEqual(offline["runtime"], "openai")
+        self.assertEqual(offline["endpoint"], "http://127.0.0.1:8080")
+
+        endpoint = classify_diagnostic_error(
+            OllamaError("Ollama HTTP 404: 404 page not found", kind="http", status_code=404),
+            profile=profile,
+        )
+        self.assertEqual(endpoint["kind"], "endpoint_mismatch")
+
+        alias = classify_diagnostic_error(
+            OllamaError("backend HTTP 404: model alias-x not found", kind="http", status_code=404),
+            profile=profile,
+        )
+        self.assertEqual(alias["kind"], "model_alias_missing")
+        self.assertEqual(alias["stage"], "alias")
+        self.assertEqual(alias["alias"], "alias-x")
+
+        protocol = classify_diagnostic_error(
+            OllamaError("bad json", kind="invalid_json"),
+            profile=profile,
+        )
+        self.assertEqual(protocol["kind"], "protocol_error")
+
+        runtime = classify_diagnostic_error(ModuleNotFoundError("No module named 'mcp'"), stage="spawn")
+        self.assertEqual(runtime["kind"], "runtime_missing")
+        self.assertEqual(runtime["stage"], "spawn")
+
+        missing = classify_missing_alias(profile, ["other-model"])
+        self.assertEqual(missing["kind"], "model_alias_missing")
+        self.assertIn("other-model", missing["message"])
+        self.assertIsNotNone(missing["hint"])
+
+        native = classify_model_response({"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}})
+        self.assertEqual(native["kind"], "native_tool_call")
+        text = classify_model_response({"message": {"role": "assistant", "content": "I would edit the file"}})
+        self.assertEqual(text["kind"], "text_response_instead_of_tool_call")
+        self.assertIsNotNone(text["hint"])
+        empty = classify_model_response({"message": {"role": "assistant", "content": ""}})
+        self.assertEqual(empty["kind"], "empty_model_response")
+
+        self.assertTrue(model_alias_served("qwen2.5-coder", ["qwen2.5-coder:latest"], "ollama"))
+        self.assertTrue(model_alias_served("Demo-Q4.gguf", ["Demo-Q4"], "openai"))
+        self.assertFalse(model_alias_served("missing-alias", ["other"], "openai"))
+
+
 if __name__ == "__main__":
     unittest.main()

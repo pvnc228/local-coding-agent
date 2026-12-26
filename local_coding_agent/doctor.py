@@ -12,8 +12,15 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Sequence
 
-from .ollama_adapter import OllamaClient
-from .profiles import list_profiles
+from .ollama_adapter import (
+    OllamaClient,
+    build_client,
+    classify_diagnostic_error,
+    classify_missing_alias,
+    classify_model_response,
+    model_alias_served,
+)
+from .profiles import get_profile, list_profiles
 
 RECOMMENDED_PROFILES = [
     {
@@ -184,11 +191,17 @@ def check_ollama_api(endpoint: str = "http://127.0.0.1:11434") -> tuple[CheckRes
             details={"endpoint": endpoint, "latency_ms": latency_ms, "model_count": len(names)},
         ), names
     except Exception as exc:
+        diagnosis = classify_diagnostic_error(exc, endpoint=endpoint)
         return CheckResult(
             name="Ollama API",
             status="fail",
-            message=f"Failed to connect to Ollama at {endpoint}: {exc}",
-            details={"endpoint": endpoint, "error": str(exc)},
+            message=f"Failed to connect to Ollama at {endpoint}: {exc} [{diagnosis['kind']}]",
+            details={
+                "endpoint": endpoint,
+                "error": str(exc),
+                "error_kind": diagnosis["kind"],
+                "hint": diagnosis.get("hint"),
+            },
         ), []
 
 
@@ -279,7 +292,146 @@ def recommend_models(installed_names: Sequence[str]) -> dict[str, Any]:
     }
 
 
-def diagnose_environment(endpoint: str = "http://127.0.0.1:11434") -> DoctorReport:
+def check_profile_backend(
+    profile: Any,
+    *,
+    probe_tools: bool = False,
+) -> tuple[list[CheckResult], list[str]]:
+    """Check runtime/provider, endpoint, model alias and optionally tool calling."""
+    try:
+        client = build_client(profile)
+        start = time.perf_counter()
+        data = client.available_models()
+        latency_ms = round((time.perf_counter() - start) * 1000, 1)
+        raw_models = data.get("models", []) if isinstance(data, dict) else []
+        names = [
+            model.get("name")
+            for model in raw_models
+            if isinstance(model, dict) and isinstance(model.get("name"), str)
+        ]
+    except Exception as error:
+        diagnosis = classify_diagnostic_error(error, profile=profile, stage="endpoint")
+        return [
+            CheckResult(
+                name="Backend Profile",
+                status="fail",
+                message=(
+                    f"{profile.name} ({profile.provider}) at {profile.endpoint}: "
+                    f"{diagnosis['message']} [{diagnosis['kind']}]"
+                ),
+                details={
+                    "provider": profile.provider,
+                    "endpoint": profile.endpoint,
+                    "model": profile.model,
+                    "error_kind": diagnosis["kind"],
+                    "stage": diagnosis.get("stage"),
+                    "hint": diagnosis.get("hint"),
+                },
+            )
+        ], []
+
+    checks = [
+        CheckResult(
+            name="Backend Profile",
+            status="ok",
+            message=(
+                f"{profile.name} ({profile.provider}) at {profile.endpoint} "
+                f"(latency: {latency_ms}ms, {len(names)} models)"
+            ),
+            details={
+                "provider": profile.provider,
+                "endpoint": profile.endpoint,
+                "model": profile.model,
+                "latency_ms": latency_ms,
+                "model_count": len(names),
+            },
+        )
+    ]
+    if model_alias_served(profile.model, names, profile.provider):
+        checks.append(
+            CheckResult(
+                name="Model Alias",
+                status="ok",
+                message=f"{profile.model} is served by {profile.endpoint}",
+                details={"model": profile.model, "provider": profile.provider},
+            )
+        )
+    else:
+        diagnosis = classify_missing_alias(profile, names)
+        checks.append(
+            CheckResult(
+                name="Model Alias",
+                status="fail",
+                message=diagnosis["message"],
+                details={
+                    "provider": profile.provider,
+                    "endpoint": profile.endpoint,
+                    "model": profile.model,
+                    "served_count": len(names),
+                    "served_examples": ", ".join(names[:8]),
+                    "error_kind": diagnosis["kind"],
+                    "hint": diagnosis.get("hint"),
+                },
+            )
+        )
+
+    if probe_tools:
+        from dataclasses import replace
+
+        probe_profile = replace(profile, timeout_seconds=min(float(profile.timeout_seconds), 15.0))
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "description": "Reply with a tool call when asked to check tool support.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                    },
+                },
+            }
+        ]
+        try:
+            response = build_client(probe_profile).chat(
+                [{"role": "user", "content": "Call the ping tool with ok=true."}],
+                tools=tools,
+            )
+            diagnosis = classify_model_response(response)
+            kind = diagnosis["kind"]
+            status = "ok" if kind == "native_tool_call" else "warn"
+            checks.append(
+                CheckResult(
+                    name="Native Tool Call",
+                    status=status,
+                    message=f"{profile.model}: {diagnosis['message']} [{kind}]",
+                    details={"model": profile.model, "kind": kind, "hint": diagnosis.get("hint")},
+                )
+            )
+        except Exception as error:
+            diagnosis = classify_diagnostic_error(error, profile=profile, stage="tool_call")
+            checks.append(
+                CheckResult(
+                    name="Native Tool Call",
+                    status="fail",
+                    message=f"{profile.model}: {diagnosis['message']} [{diagnosis['kind']}]",
+                    details={
+                        "model": profile.model,
+                        "error_kind": diagnosis["kind"],
+                        "hint": diagnosis.get("hint"),
+                    },
+                )
+            )
+    return checks, names
+
+
+def diagnose_environment(
+    endpoint: str | None = None,
+    profile: str | None = None,
+    *,
+    probe_tools: bool = False,
+) -> DoctorReport:
     checks = []
 
     # 1. Python version check
@@ -302,9 +454,16 @@ def diagnose_environment(endpoint: str = "http://127.0.0.1:11434") -> DoctorRepo
     mem_check = check_host_memory()
     checks.append(mem_check)
 
-    # 4. Ollama API check
-    ollama_check, installed_models = check_ollama_api(endpoint)
-    checks.append(ollama_check)
+    # 4. Backend check (profile-aware when --profile is provided)
+    installed_models: list[str] = []
+    if profile is not None:
+        overrides: dict[str, object] = {"endpoint": endpoint} if endpoint else {}
+        selected = get_profile(profile, **overrides)
+        backend_checks, installed_models = check_profile_backend(selected, probe_tools=probe_tools)
+        checks.extend(backend_checks)
+    else:
+        ollama_check, installed_models = check_ollama_api(endpoint or "http://127.0.0.1:11434")
+        checks.append(ollama_check)
 
     # Model catalog & recommendations
     models_rec = recommend_models(installed_models)

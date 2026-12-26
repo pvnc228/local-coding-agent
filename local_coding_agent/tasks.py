@@ -180,16 +180,10 @@ if _MCP_AVAILABLE:
             if not _client_declared_tasks(ctx):
                 return await call_next(ctx)
             try:
-                from .service import DelegationRequest
-                from .task import TaskEnvelope
+                from .mcp_server import build_delegate_request
 
                 arguments = params.arguments or {}
-                request = DelegationRequest(
-                    request_id=arguments.get("request_id"),
-                    workspace_ref=arguments.get("workspace_ref"),
-                    model_profile=arguments.get("model_profile") or self._default_profile,
-                    task=TaskEnvelope.from_mapping(arguments.get("task") or {}),
-                )
+                request = build_delegate_request(arguments, self._default_profile)
             except (TypeError, ValueError):
                 # Invalid arguments must report the same synchronous policy failure
                 # as the non-task path; fall through to the real handler.

@@ -50,18 +50,18 @@ The dot in the top strip describes the local engine: **blue** is online, **amber
 
 ## Why does it say Offline?
 
-The app polls the local engines every few seconds with a short timeout of 0.3 seconds:
+The app polls the local engines every few seconds with a short timeout of 0.3 seconds at the effective endpoints (`/api/status` reports them):
 
-- Ollama at `http://127.0.0.1:11434/api/tags`
-- llama-server at `http://127.0.0.1:8080/v1/models`
+- Ollama at `<ollama_endpoint>/api/tags` (default `http://127.0.0.1:11434`)
+- llama-server at `<llama_endpoint>/v1/models` (default `http://127.0.0.1:8080`)
 
-An answer with HTTP 200 means online. HTTP 503 means the engine is loading a model. A refused connection, a timeout or any other answer shows as Offline. The top strip shows the engine that the selected model profile uses.
+The Desktop Harness resolves overrides from `LOCAL_CODING_AGENT_OLLAMA_ENDPOINT`, then `OLLAMA_ENDPOINT`, then `OLLAMA_HOST` for Ollama, and `LOCAL_CODING_AGENT_LLAMA_SERVER_ENDPOINT`, then `LLAMA_SERVER_ENDPOINT`, then `LLAMA_ENDPOINT` for llama-server (URLs or `host:port`; see [Architecture](ARCHITECTURE.md#vram--context-management) for normalization rules). An answer with HTTP 200 means online. HTTP 503 means the engine is loading a model. A refused connection, a timeout or any other answer shows as Offline. The top strip shows the engine that the selected model profile uses.
 
 To fix it:
 
-1. Open **Local inference servers** from the top strip. It shows both engines and their ports.
+1. Open **Local inference servers** from the top strip. It shows both engines and their effective endpoints.
 2. Pick a model in **Model and profile** and press **Load into VRAM**. The matching engine starts together with the model. The reply card for an offline engine has the same action as **Load model and start**.
-3. If you run Ollama or llama-server yourself, start it on the default port above. The Harness checks only those two addresses.
+3. If you run Ollama or llama-server yourself, start it on the configured endpoint (or the default port above when no override is set).
 
 A reply card with "Engine offline" appears when a chat request reaches no engine. Run `local-agent doctor` in a terminal to check Python, Git, Ollama, memory and models in one pass.
 

@@ -306,15 +306,22 @@ def render_delegated_panel() -> str:
       <div class="queue">
         <div class="pane-head">
           <h2 class="pane-title">Background queue</h2>
-          <span class="pane-note">Runs one task at a time</span>
+          <span class="pane-note" id="taskQueueSummary">Runs one task at a time</span>
         </div>
         <form id="taskQueueForm" onsubmit="submitQueuedTask(event)" class="queue-form">
+          <div id="taskQueueRetryNote" class="queue-retry hidden" role="status"></div>
+          <label class="label" for="taskQueueGoal">Task goal</label>
           <textarea id="taskQueueGoal" rows="3" class="input" placeholder="Describe one atomic coding task to delegate"></textarea>
+          <label class="label" for="taskQueueFiles">Files</label>
           <input id="taskQueueFiles" type="text" class="input mono" placeholder="Files, comma-separated">
+          <label class="label" for="taskQueueChecks">Checks</label>
           <input id="taskQueueChecks" type="text" class="input mono" placeholder="Checks, comma-separated commands">
+          <label class="queue-check"><input id="taskQueueAllowTestEdits" type="checkbox"> Allow test edits (independent check required)</label>
+          <label class="label" for="taskQueueProfile">Profile</label>
           <div class="queue-form-row">
             <input id="taskQueueProfile" type="text" class="input mono" placeholder="Profile (default)">
             <button type="submit" id="btnSubmitTask" class="btn btn--primary">Queue task</button>
+            <button type="button" id="btnCancelTaskRetry" onclick="cancelTaskRetry()" class="btn hidden">Cancel retry</button>
           </div>
         </form>
         <div id="taskQueueList" class="queue-list"></div>
@@ -346,6 +353,34 @@ def render_delegated_panel() -> str:
             <div>
               <dt class="label">Targeted checks</dt>
               <dd class="mono" id="delegatedChecks">Not selected</dd>
+            </div>
+            <div>
+              <dt class="label">Stage</dt>
+              <dd id="delegatedStage">&mdash;</dd>
+            </div>
+            <div>
+              <dt class="label">Backend</dt>
+              <dd class="mono" id="delegatedBackend">&mdash;</dd>
+            </div>
+            <div>
+              <dt class="label">Queue / slot</dt>
+              <dd id="delegatedQueue">&mdash;</dd>
+            </div>
+            <div>
+              <dt class="label">Outcome</dt>
+              <dd class="mono" id="delegatedOutcome">&mdash;</dd>
+            </div>
+            <div>
+              <dt class="label">Test edits</dt>
+              <dd id="delegatedTestEdits">&mdash;</dd>
+            </div>
+            <div>
+              <dt class="label">Redacted</dt>
+              <dd class="mono" id="delegatedRedacted">&mdash;</dd>
+            </div>
+            <div class="span2">
+              <dt class="label">Previous attempt</dt>
+              <dd id="delegatedPrevious">&mdash;</dd>
             </div>
           </dl>
         </div>
@@ -465,7 +500,7 @@ def render_modals() -> str:
         <div class="kv">
           <div><span>Provider</span><span id="profProvider">ollama</span></div>
           <div><span>Context limit</span><span id="profCtx">8192 tokens</span></div>
-          <div><span>Endpoint</span><span id="profEndpoint">http://127.0.0.1:11434</span></div>
+          <div><span>Endpoint</span><span id="profEndpoint">&mdash;</span></div>
         </div>
 
         <div class="row-split">
@@ -490,11 +525,11 @@ def render_modals() -> str:
       </div>
       <div class="dialog-body">
         <div class="engine">
-          <div class="engine-name"><span class="dot" id="dotOllama"></span><span>Ollama engine</span><span class="mono status-line">:11434</span></div>
+          <div class="engine-name"><span class="dot" id="dotOllama"></span><span>Ollama engine</span><span class="mono status-line" id="ollamaEndpointLabel">&mdash;</span></div>
           <div class="engine-status" id="labelOllamaStatus">Checking&hellip;</div>
         </div>
         <div class="engine">
-          <div class="engine-name"><span class="dot" id="dotLlama"></span><span>llama-server engine</span><span class="mono status-line">:8080</span></div>
+          <div class="engine-name"><span class="dot" id="dotLlama"></span><span>llama-server engine</span><span class="mono status-line" id="llamaEndpointLabel">&mdash;</span></div>
           <div class="engine-status" id="labelLlamaStatus">Checking&hellip;</div>
         </div>
         <p class="field-help">Servers start together with a model. Pick a model in Model and profile and press Load into VRAM; the matching engine starts automatically.</p>

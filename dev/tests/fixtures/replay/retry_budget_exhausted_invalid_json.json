@@ -1,0 +1,35 @@
+{
+  "name": "retry_budget_exhausted_invalid_json",
+  "description": "Two malformed final answers exhaust the retry budget and return the structured escalation.",
+  "source": "cleaned from C106 holdout ETC_339 / ETC_373a invalid_json failures",
+  "tags": ["malformed_json", "retry_budget", "final_json"],
+  "task": {
+    "id": "replay-retry-exhausted",
+    "goal": "Return a candidate result for src/value.py.",
+    "files": ["src/value.py"],
+    "checks": []
+  },
+  "controller": {"max_turns": 4, "max_retries": 1, "max_repair_rounds": 0},
+  "workspace": {"src/value.py": "VALUE = 1\n"},
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"cut off"
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"still broken"
+      }
+    }
+  ],
+  "expected": {
+    "status": "failed",
+    "error_kind": "retry_budget_exhausted",
+    "model_calls": 2,
+    "audit_events_include": ["retry", "escalation"],
+    "audit_counts": {"retry": 1, "escalation": 1}
+  }
+}

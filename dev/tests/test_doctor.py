@@ -99,5 +99,73 @@ class TestDoctor(unittest.TestCase):
             self.assertIn("Ollama API: Connected", rendered)
 
 
+    def test_check_profile_backend_reports_endpoint_and_alias_failures(self):
+        from local_coding_agent.doctor import check_profile_backend
+        from local_coding_agent.ollama_adapter import OllamaError
+        from local_coding_agent.profiles import get_profile
+
+        profile = get_profile("gemma4-e4b-128k")
+        with patch("local_coding_agent.doctor.build_client") as build_client:
+            build_client.return_value.available_models.side_effect = OllamaError("connection refused", kind="transport")
+            checks, installed = check_profile_backend(profile)
+        self.assertEqual(installed, [])
+        self.assertEqual(checks[0].name, "Backend Profile")
+        self.assertEqual(checks[0].status, "fail")
+        self.assertEqual(checks[0].details["error_kind"], "backend_offline")
+        self.assertIn("hint", checks[0].details)
+
+        with patch("local_coding_agent.doctor.build_client") as build_client:
+            build_client.return_value.available_models.return_value = {
+                "models": [{"name": "some-other-model"}]
+            }
+            checks, installed = check_profile_backend(profile)
+        self.assertEqual(installed, ["some-other-model"])
+        by_name = {check.name: check for check in checks}
+        self.assertEqual(by_name["Backend Profile"].status, "ok")
+        self.assertEqual(by_name["Model Alias"].status, "fail")
+        self.assertEqual(by_name["Model Alias"].details["error_kind"], "model_alias_missing")
+        self.assertIn("gemma-4-e4b-q4", by_name["Model Alias"].message)
+
+    def test_check_profile_backend_probe_detects_text_instead_of_native_tool_call(self):
+        from local_coding_agent.doctor import check_profile_backend
+        from local_coding_agent.profiles import get_profile
+
+        profile = get_profile("gemma4-e4b-128k")
+        with patch("local_coding_agent.doctor.build_client") as build_client:
+            build_client.return_value.available_models.return_value = {
+                "models": [{"name": profile.model}]
+            }
+            build_client.return_value.chat.return_value = {
+                "message": {"role": "assistant", "content": "here is some text instead"}
+            }
+            checks, _ = check_profile_backend(profile, probe_tools=True)
+        by_name = {check.name: check for check in checks}
+        self.assertEqual(by_name["Model Alias"].status, "ok")
+        self.assertEqual(by_name["Native Tool Call"].status, "warn")
+        self.assertIn("text_response_instead_of_tool_call", by_name["Native Tool Call"].message)
+        self.assertIsNotNone(by_name["Native Tool Call"].details["hint"])
+
+    def test_diagnose_environment_with_profile_skips_fixed_ollama_check(self):
+        from local_coding_agent.doctor import check_profile_backend
+
+        backend_checks = [
+            CheckResult(name="Backend Profile", status="ok", message="connected"),
+            CheckResult(name="Model Alias", status="ok", message="alias served"),
+        ]
+        with patch("local_coding_agent.doctor.check_git_installed", return_value=CheckResult(name="Git", status="ok", message="git")), \
+             patch("local_coding_agent.doctor.check_host_memory", return_value=CheckResult(name="RAM", status="ok", message="ram")), \
+             patch("local_coding_agent.doctor.check_profile_backend", return_value=(backend_checks, ["gemma-4-e4b-q4"])) as profile_check, \
+             patch("local_coding_agent.doctor.check_ollama_api") as ollama_check:
+            report = diagnose_environment(profile="gemma4-e4b-128k", probe_tools=True)
+        self.assertTrue(report.is_healthy)
+        ollama_check.assert_not_called()
+        profile_check.assert_called_once()
+        kwargs = profile_check.call_args.kwargs
+        self.assertTrue(kwargs["probe_tools"])
+        selected = profile_check.call_args.args[0]
+        self.assertEqual(selected.provider, "openai")
+        self.assertEqual(selected.endpoint, "http://127.0.0.1:8080")
+
+
 if __name__ == "__main__":
     unittest.main()

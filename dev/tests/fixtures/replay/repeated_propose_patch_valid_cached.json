@@ -1,0 +1,65 @@
+{
+  "name": "repeated_propose_patch_valid_cached",
+  "description": "A repeated propose_patch after a valid patch returns the cached patch and does not execute tool twice; final JSON reuses the patch.",
+  "source": "synthetic canonical replay of repeated propose_patch with a valid edit",
+  "tags": ["repeated_propose_patch", "cached_result"],
+  "task": {
+    "id": "replay-repeated-patch-valid",
+    "goal": "Change VALUE to 2 in src/value.py.",
+    "files": ["src/value.py"],
+    "checks": []
+  },
+  "controller": {"max_turns": 5, "max_retries": 1, "max_repair_rounds": 0},
+  "workspace": {"src/value.py": "VALUE = 1\n"},
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "propose_patch",
+              "arguments": {
+                "edits": [
+                  {"file": "src/value.py", "search": "VALUE = 1\n", "replace": "VALUE = 2\n"}
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "propose_patch",
+              "arguments": {
+                "edits": [
+                  {"file": "src/value.py", "search": "VALUE = 1\n", "replace": "VALUE = 2\n"}
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"Updated VALUE.\",\"patch\":\"\",\"checks\":[],\"risks\":[]}"
+      }
+    }
+  ],
+  "expected": {
+    "status": "accepted",
+    "model_calls": 3,
+    "validation_valid": true,
+    "patch_contains": "+VALUE = 2",
+    "audit_events_include": ["tool_call_skipped_duplicate"],
+    "audit_counts": {"tool_call": 1, "tool_call_skipped_duplicate": 1},
+    "messages_include": ["already executed with valid patch"]
+  }
+}

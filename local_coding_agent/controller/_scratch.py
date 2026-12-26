@@ -8,11 +8,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import shutil
-import shlex
 import stat
 import subprocess
 import tempfile
@@ -23,35 +21,11 @@ from typing import Any, Iterator
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
 from ..prescriptions import redact_check_output
 from ..task import TaskEnvelope
+from ..test_policy import check_target_issues, test_edit_issues
 from ..validators import _normalize_task_path, apply_patch, parse_unified_diff
 from ._post_apply import run_post_apply_checks
 
 _EXCLUDED = {'.git', '.venv', 'venv', 'node_modules', '__pycache__', '.local-run', '.pytest_cache'}
-
-
-def check_target_issues(task: TaskEnvelope, changed) -> list[str]:
-    targets = set()
-    for command in task.checks:
-        try:
-            for token in shlex.split(command, posix=False):
-                path = token.strip('\"\'').split('::', 1)[0].replace('\\', '/').removeprefix('./')
-                targets.add(os.path.normcase(path).replace('\\', '/'))
-        except ValueError:
-            continue
-    protected = []
-    for name in changed:
-        normalized = os.path.normcase(name.replace('\\', '/')).replace('\\', '/')
-        for target in targets:
-            if target == '.':
-                match = Path(name).name.startswith('test_') or Path(name).name.endswith('_test.py')
-            else:
-                match = (normalized == target or
-                         normalized.startswith(target.rstrip('/') + '/') or
-                         fnmatchcase(normalized, target))
-            if match:
-                protected.append(name)
-                break
-    return ['do not change an explicit check target: ' + ', '.join(protected)] if protected else []
 
 
 def _cancel(event: Event | None) -> None:
@@ -193,7 +167,12 @@ def verify_in_scratch(workspace: str | Path, patch: str, task: TaskEnvelope, *,
     audit = audit if audit is not None else []
     changed, issues = parse_unified_diff(patch) if patch.strip() else ((), [])
     allowed = {_normalize_task_path(name) for name in task.files}
-    if issues or check_target_issues(task, changed) or any(_normalize_task_path(name) not in allowed for name in changed):
+    if (
+        issues
+        or check_target_issues(task, changed)
+        or test_edit_issues(task, changed)
+        or any(_normalize_task_path(name) not in allowed for name in changed)
+    ):
         return ScratchVerdict(state='apply_failed', detail='patch is invalid or outside task allowlist')
     try:
         with scratch_workspace(workspace, cancel_event=cancel_event, audit=audit) as scratch:

@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -19,6 +20,7 @@ from .controller import Controller, ModelClient, mediated_apply
 from .controller._post_apply import apply_failure, files_snapshot
 from .ollama_adapter import ModelProfile, build_client
 from .profiles import get_profile
+from .redaction import redact_data, redact_persisted_result, redact_result, redact_text
 from .stats import append_stats, default_stats_path
 from .task import TaskEnvelope
 from .quality import run_quality
@@ -90,6 +92,7 @@ class _CachedResult:
     result: dict[str, Any] | None = None
     request: DelegationRequest | None = None
     snapshot: dict[str, str | None] | None = None
+    request_redacted: bool = False
 
 
 class DelegationService:
@@ -187,13 +190,18 @@ class DelegationService:
                         "request_id was already used with a different request payload",
                     )
                 else:
+                    # Cache hit: the incoming request carries the raw task
+                    # (including executable checks), so Apply in this process
+                    # can use it instead of the masked persisted snapshot.
+                    cached.request = request
+                    cached.request_redacted = False
                     self._cache.move_to_end(cache_key)
                     owner = False
 
             if not owner:
                 cached.completed.wait()
                 assert cached.result is not None
-                return copy.deepcopy(cached.result)
+                return copy.deepcopy(self._normalize_result(cached.result))
 
             result: dict[str, Any] | None = None
             workspace = self._workspaces.get(request.workspace_ref)
@@ -208,8 +216,11 @@ class DelegationService:
                         controller_started=controller_started,
                     )
                 except Exception as error:
-                    import traceback
-                    traceback.print_exc(file=sys.stderr)
+                    safe_error, _ = redact_text(str(error))
+                    print(
+                        f"controller execution failed: {type(error).__name__}: {safe_error}"[:1000],
+                        file=sys.stderr,
+                    )
                     result = self._policy_failure("controller_error", f"controller execution failed: {error}")
             finally:
                 if result is None:
@@ -279,6 +290,9 @@ class DelegationService:
                 "checks_results": result.get("checks") if isinstance(result.get("checks"), list) else [],
                 "error": str(error),
             }
+            record, redacted = redact_data(record)
+            if redacted:
+                record["redacted_secrets"] = redacted
             tasks = [t for t in tasks if t.get("id") != record["id"]]
             tasks.insert(0, record)
             path.write_text(json.dumps(tasks[:100], indent=2, ensure_ascii=False), encoding="utf-8")
@@ -366,6 +380,12 @@ class DelegationService:
                 "applying a non-empty patch requires at least one targeted check",
                 audit,
             )
+        if record.request_redacted:
+            return apply_failure(
+                "checks_unavailable",
+                "persisted request was redacted; re-submit the request to apply",
+                audit,
+            )
 
         workspace = self._workspaces.get(request.workspace_ref)
         if workspace is None:
@@ -399,6 +419,9 @@ class DelegationService:
         if result.get("applied") is True:
             result["summary"] = proposal.get("summary", "")
             result["patch"] = patch
+        result, redacted = redact_result(result)
+        if redacted:
+            result["redacted_secrets"] = int(result.get("redacted_secrets", 0)) + redacted
         return result
 
 
@@ -425,17 +448,30 @@ class DelegationService:
             freshness = "unknown"
         else:
             freshness = "current" if current == record.snapshot else "stale"
-        return {
+        raw_patch = proposal.get("patch", "")
+        preview = {
             "status": proposal.get("status"),
             "request_id": request_id,
             "workspace_ref": workspace_ref,
             "summary": proposal.get("summary", ""),
             "files": list(request.task.files),
             "checks": list(request.task.checks),
-            "patch": proposal.get("patch", ""),
+            "checks_redacted": bool(record.request_redacted),
+            "patch": raw_patch,
+            "test_edits": bool(proposal.get("test_edits", False)),
+            "test_files": list(proposal.get("test_files", [])),
             "snapshot": dict(record.snapshot) if record.snapshot is not None else current,
             "freshness": freshness,
         }
+        preview, redacted = redact_data(preview)
+        patch_masked = preview["patch"] != raw_patch
+        preview["patch_masked"] = patch_masked
+        if patch_masked:
+            preview["patch_note"] = (
+                "display is masked; the original raw patch including masked values will be applied"
+            )
+        preview["redacted_secrets"] = int(proposal.get("redacted_secrets", 0)) + redacted
+        return preview
 
     def _idempotency_path(self, workspace_ref: str) -> Path | None:
         if self._idempotency_dir is None:
@@ -478,25 +514,46 @@ class DelegationService:
                 or not isinstance(request_mapping, Mapping)
             ):
                 continue
+            task_mapping = request_mapping.get("task")
+            if not isinstance(task_mapping, Mapping):
+                continue
+            if "allow_test_edits" not in task_mapping or "test_files" not in task_mapping:
+                continue
+            stored_context = task_mapping.get("context", "")
+            if stored_context and not (
+                isinstance(stored_context, str) and stored_context.startswith("sha256:")
+            ):
+                continue
+            request_redacted = entry.get("request_redacted")
+            fingerprint = entry.get("fingerprint")
+            if (
+                not isinstance(request_redacted, bool)
+                or not isinstance(fingerprint, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+            ):
+                continue
             try:
                 request = DelegationRequest.from_mapping(request_mapping)
             except (TypeError, ValueError):
                 continue
-            fingerprint = entry.get("fingerprint")
             if (
                 request.request_id != request_id
                 or request.workspace_ref != workspace_ref
-                or fingerprint != self._fingerprint(request)
             ):
                 continue
             key = (caller_id, workspace_ref, request_id)
             if key not in self._cache:
+                sanitized, sanitized_count = redact_persisted_result(result)
+                normalized_result = self._normalize_result(sanitized)
+                if sanitized_count:
+                    normalized_result["redacted_secrets"] += sanitized_count
                 record = _CachedResult(
                     fingerprint=fingerprint,
                     completed=Event(),
-                    result=copy.deepcopy(dict(result)),
+                    result=normalized_result,
                     request=request,
                     snapshot=dict(snapshot) if snapshot is not None else None,
+                    request_redacted=request_redacted,
                 )
                 record.completed.set()
                 self._cache[key] = record
@@ -523,13 +580,21 @@ class DelegationService:
                 or record.request is None
             ):
                 continue
+            # shortcut: for accepted proposals top-level patch/edits stay raw
+            # so a restarted service can still apply them; context is hashed,
+            # host text/checks are masked (checks that changed set
+            # request_redacted so Apply fails closed), nested patch-like fields
+            # are masked for every status, and file mode is 0600 best-effort.
+            snapshot, checks_redacted = self._request_snapshot(record.request)
+            persisted_result, _ = redact_persisted_result(record.result)
             entries.append(
                 {
                     "caller_id": caller_id,
                     "request_id": request_id,
                     "fingerprint": record.fingerprint,
-                    "request": asdict(record.request),
-                    "result": record.result,
+                    "request_redacted": bool(checks_redacted or record.request_redacted),
+                    "request": snapshot,
+                    "result": persisted_result,
                     "snapshot": record.snapshot,
                 }
             )
@@ -542,6 +607,10 @@ class DelegationService:
                 encoding="utf-8",
             )
             temp.replace(path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
         except (OSError, TypeError, ValueError):
             try:
                 temp.unlink(missing_ok=True)
@@ -563,13 +632,53 @@ class DelegationService:
 
     @staticmethod
     def _normalize_result(result: Mapping[str, Any]) -> dict[str, Any]:
-        normalized = dict(result)
+        normalized, redacted = redact_result(dict(result))
+        if redacted:
+            normalized["redacted_secrets"] = int(normalized.get("redacted_secrets", 0)) + redacted
+        normalized.setdefault("test_edits", False)
+        normalized.setdefault("test_files", [])
+        normalized.setdefault("redacted_secrets", 0)
         normalized["applied"] = False
         return normalized
 
     @staticmethod
+    def _request_snapshot(request: DelegationRequest) -> tuple[dict[str, Any], bool]:
+        mapping = asdict(request)
+        task = dict(mapping["task"])
+        context = task.get("context", "")
+        task["context"] = (
+            "sha256:" + hashlib.sha256(context.encode("utf-8")).hexdigest() if context else ""
+        )
+        if isinstance(task.get("goal"), str):
+            task["goal"] = redact_text(task["goal"])[0]
+        checks_redacted = False
+        for field in ("constraints", "acceptance", "checks"):
+            values = task.get(field) or []
+            redacted_values = []
+            for item in values:
+                if isinstance(item, str):
+                    redacted, count = redact_text(item)
+                    if field == "checks" and redacted != item:
+                        checks_redacted = True
+                    redacted_values.append(redacted)
+                else:
+                    redacted_values.append(item)
+            task[field] = redacted_values
+        mapping["task"] = task
+        return mapping, checks_redacted
+
+    @staticmethod
     def _fingerprint(request: DelegationRequest) -> str:
-        return json.dumps(asdict(request), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        # Fingerprint hashes the RAW request so different secrets in the same
+        # request_id still produce idempotency_conflict. Older persisted
+        # entries without request_redacted/64-hex fingerprint are cache misses.
+        raw = json.dumps(
+            asdict(request),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _policy_failure(kind: str, message: str) -> dict[str, Any]:

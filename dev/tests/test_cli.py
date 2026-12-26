@@ -852,6 +852,282 @@ class CliTests(unittest.TestCase):
         self.assertEqual((ws / "hello.py").read_text(encoding="utf-8"), "VALUE = 1\n")
 
 
+    def test_cli_doctor_profile_and_probe_tools_flags(self):
+        args = build_parser().parse_args(
+            ["doctor", "--profile", "gemma4-e4b-128k", "--probe-tools", "--json"]
+        )
+        self.assertIsNone(args.endpoint)
+        self.assertEqual(args.profile, "gemma4-e4b-128k")
+        self.assertTrue(args.probe_tools)
+
+    def test_cli_init_mcp_gguf_endpoint_provider_verify_flags(self):
+        args = build_parser().parse_args(
+            [
+                "init-mcp", "--client", "claude", "--endpoint", "http://127.0.0.1:8080",
+                "--provider", "openai", "--model-alias", "alias", "--gguf", "demo.gguf",
+                "--verify", "--json",
+            ]
+        )
+        self.assertEqual(args.endpoint, "http://127.0.0.1:8080")
+        self.assertEqual(args.provider, "openai")
+        self.assertEqual(args.model_alias, "alias")
+        self.assertEqual(str(args.gguf), "demo.gguf")
+        self.assertTrue(args.verify)
+        self.assertTrue(args.json)
+
+    def test_serve_mcp_applies_provider_and_model_alias_overrides(self):
+        from local_coding_agent.cli._handlers2 import _handle_serve_mcp
+        from local_coding_agent.profiles import get_profile
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = build_parser().parse_args(
+                [
+                    "serve-mcp", "--workspace", temp_dir,
+                    "--profile", "qwen3-8b-q6k",
+                    "--provider", "openai",
+                    "--model-alias", "Served-Alias",
+                    "--endpoint", "http://127.0.0.1:8080",
+                ]
+            )
+            with mock.patch("local_coding_agent.mcp_server.build_server") as build_server:
+                self.assertEqual(_handle_serve_mcp(args), 0)
+        service = build_server.call_args.args[0]
+        client = service._model_factory(get_profile("qwen3-8b-q6k", endpoint="http://127.0.0.1:8080"))
+        self.assertEqual(client.profile.provider, "openai")
+        self.assertEqual(client.profile.model, "Served-Alias")
+        self.assertEqual(client.profile.endpoint, "http://127.0.0.1:8080")
+
+    def test_chat_backend_error_uses_shared_classification(self):
+        from local_coding_agent.cli import handle_subcommand
+        from local_coding_agent.ollama_adapter import OllamaError
+
+        fake_client = mock.Mock()
+        fake_client.chat.side_effect = OllamaError("connection refused", kind="transport")
+        buf = io.StringIO()
+        with mock.patch("local_coding_agent.cli._handlers2.build_client", return_value=fake_client), \
+             mock.patch("local_coding_agent.cli._handlers2.get_profile", return_value=mock.Mock()), \
+             contextlib.redirect_stdout(buf):
+            code = handle_subcommand(build_parser().parse_args(["chat", "hello", "--mode", "chat", "--json"]))
+        self.assertEqual(code, 2)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["error"]["kind"], "backend_offline")
+        self.assertIn("offline", payload["error"]["hint"].lower())
+
+
+    def test_cli_delegate_and_apply_test_edit_flags(self):
+        args = build_parser().parse_args(
+            [
+                "delegate", "--task", "{}", "--allow-test-edits",
+                "--test-file", "tests/test_a.py", "--test-file", "src/helper.py",
+            ]
+        )
+        self.assertTrue(args.allow_test_edits)
+        self.assertEqual(args.test_files, ["tests/test_a.py", "src/helper.py"])
+
+        default = build_parser().parse_args(["delegate", "--task", "{}"])
+        self.assertIsNone(default.allow_test_edits)
+        self.assertIsNone(default.test_files)
+
+        apply_args = build_parser().parse_args(
+            [
+                "apply", "--patch", "x", "--file", "tests/test_a.py",
+                "--allow-test-edits", "--test-file", "tests/test_a.py",
+            ]
+        )
+        self.assertTrue(apply_args.allow_test_edits)
+        self.assertEqual(apply_args.test_files, ["tests/test_a.py"])
+
+    def test_handle_delegate_merges_cli_test_policy_and_prints_fields(self):
+        from local_coding_agent.cli import handle_subcommand
+        from local_coding_agent.task import TaskEnvelope
+
+        task = TaskEnvelope(
+            id="t", goal="g", files=("src/a.py",), checks=("pytest -q",),
+            test_files=("src/base.py",),
+        )
+        captured = {}
+
+        def fake_run_quality(task, controller_factory, **kwargs):
+            captured["task"] = task
+            return {
+                "status": "accepted",
+                "summary": "ok",
+                "patch": "",
+                "checks": [],
+                "risks": [],
+                "applied": False,
+                "test_edits": True,
+                "test_files": ["src/base.py", "tests/test_a.py"],
+                "redacted_secrets": 2,
+                "patch_note": "masked preview note",
+            }
+
+        buf = io.StringIO()
+        with mock.patch("local_coding_agent.cli._handlers.load_task_input", return_value=task), \
+             mock.patch("local_coding_agent.cli._handlers.run_quality", side_effect=fake_run_quality), \
+             mock.patch("local_coding_agent.cli._handlers.append_stats"), \
+             contextlib.redirect_stdout(buf):
+            code = handle_subcommand(
+                build_parser().parse_args(
+                    [
+                        "delegate", "--task", "{}", "--allow-test-edits",
+                        "--test-file", "tests/test_a.py", "--json",
+                    ]
+                )
+            )
+
+        self.assertEqual(code, 0)
+        self.assertTrue(captured["task"].allow_test_edits)
+        self.assertEqual(captured["task"].test_files, ("src/base.py", "tests/test_a.py"))
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["test_edits"])
+        self.assertEqual(payload["test_files"], ["src/base.py", "tests/test_a.py"])
+        self.assertEqual(payload["redacted_secrets"], 2)
+        self.assertEqual(payload["patch_note"], "masked preview note")
+
+    def test_handle_apply_test_edit_policy_flags(self):
+        import sys
+
+        from local_coding_agent.cli import handle_subcommand
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ws = Path(temp_dir)
+            subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True, capture_output=True)
+            tests_dir = ws / "tests"
+            tests_dir.mkdir()
+            test_file = tests_dir / "test_a.py"
+            original = "def test_a():\n    assert 1 == 2\n"
+            test_file.write_text(original, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=ws, check=True, capture_output=True)
+            patch_file = ws / "test.patch"
+            patch_file.write_text(
+                "diff --git a/tests/test_a.py b/tests/test_a.py\n"
+                "--- a/tests/test_a.py\n"
+                "+++ b/tests/test_a.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def test_a():\n"
+                "-    assert 1 == 2\n"
+                "+    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+            check = f'"{sys.executable}" -c "pass"'
+
+            denied_buf = io.StringIO()
+            with contextlib.redirect_stdout(denied_buf):
+                denied_code = handle_subcommand(
+                    build_parser().parse_args(
+                        [
+                            "apply", "--patch-file", str(patch_file), "--workspace", str(ws),
+                            "--file", "tests/test_a.py", "--check", check, "--json",
+                        ]
+                    )
+                )
+            denied = json.loads(denied_buf.getvalue())
+            self.assertEqual(denied_code, 1)
+            self.assertEqual(denied["error"]["kind"], "test_edits_not_allowed")
+            self.assertTrue(denied["test_edits"])
+            self.assertEqual(denied["test_files"], ["tests/test_a.py"])
+            self.assertEqual(test_file.read_text(encoding="utf-8"), original)
+
+            invalid_buf = io.StringIO()
+            with contextlib.redirect_stdout(invalid_buf):
+                invalid_code = handle_subcommand(
+                    build_parser().parse_args(
+                        [
+                            "apply", "--patch-file", str(patch_file), "--workspace", str(ws),
+                            "--file", "tests/test_a.py", "--check", check,
+                            "--allow-test-edits", "--test-file", "../secret.py", "--json",
+                        ]
+                    )
+                )
+            invalid = json.loads(invalid_buf.getvalue())
+            self.assertEqual(invalid_code, 1)
+            self.assertEqual(invalid["error"]["kind"], "apply_policy")
+            self.assertIn("relative and inside workspace", invalid["error"]["message"])
+            self.assertEqual(test_file.read_text(encoding="utf-8"), original)
+
+            allowed_buf = io.StringIO()
+            with contextlib.redirect_stdout(allowed_buf):
+                allowed_code = handle_subcommand(
+                    build_parser().parse_args(
+                        [
+                            "apply", "--patch-file", str(patch_file), "--workspace", str(ws),
+                            "--file", "tests/test_a.py", "--check", check,
+                            "--allow-test-edits", "--test-file", "tests/test_a.py", "--json",
+                        ]
+                    )
+                )
+            allowed = json.loads(allowed_buf.getvalue())
+            self.assertEqual(allowed_code, 0)
+            self.assertTrue(allowed["applied"])
+            self.assertTrue(allowed["test_edits"])
+            self.assertEqual(allowed["test_files"], ["tests/test_a.py"])
+            self.assertIn("assert 1 == 1", test_file.read_text(encoding="utf-8"))
+
+    def test_handle_apply_redacts_output_and_reports_fields(self):
+        from local_coding_agent.cli import handle_subcommand
+
+        ok_result = {
+            "status": "accepted",
+            "applied": True,
+            "patch": "--- a/a.py\n+++ b/a.py\n",
+            "checks": [{"command": "check", "passed": True, "stdout": "API_KEY=supersecret-value-123"}],
+            "test_edits": True,
+            "test_files": ["tests/test_a.py"],
+        }
+        buf = io.StringIO()
+        with mock.patch("local_coding_agent.cli._handlers.mediated_apply", return_value=ok_result), \
+             contextlib.redirect_stdout(buf):
+            code = handle_subcommand(
+                build_parser().parse_args(
+                    [
+                        "apply", "--patch", "diff --git a/a.py b/a.py\n", "--file", "a.py",
+                        "--check", "true", "--allow-test-edits", "--test-file", "tests/test_a.py",
+                    ]
+                )
+            )
+        output = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertNotIn("supersecret-value-123", output)
+        payload = json.loads(output)
+        self.assertGreaterEqual(payload["redacted_secrets"], 1)
+        self.assertTrue(payload["test_edits"])
+        self.assertEqual(payload["test_files"], ["tests/test_a.py"])
+
+    def test_cli_test_file_directory_requires_trailing_slash(self):
+        from local_coding_agent.cli._handlers import _apply_cli_test_policy
+        from local_coding_agent.task import TaskEnvelope
+        from local_coding_agent.test_policy import changed_test_files
+
+        def command_help(command):
+            buf = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stdout(buf):
+                build_parser().parse_args([command, "--help"])
+            return buf.getvalue()
+
+        self.assertIn("must end with '/'", " ".join(command_help("delegate").split()))
+        self.assertIn("must end with '/'", " ".join(command_help("apply").split()))
+
+        base = TaskEnvelope(
+            id="t", goal="edit custom path", files=("custom/foo.py",),
+            checks=("pytest -q",),
+        )
+        with_dir = build_parser().parse_args(
+            ["delegate", "--task", "{}", "--test-file", "custom/", "--json"]
+        )
+        task_dir = _apply_cli_test_policy(base, with_dir)
+        self.assertEqual(changed_test_files(task_dir, ["custom/foo.py"]), ["custom/foo.py"])
+
+        without_slash = build_parser().parse_args(
+            ["delegate", "--task", "{}", "--test-file", "custom", "--json"]
+        )
+        task_plain = _apply_cli_test_policy(base, without_slash)
+        self.assertEqual(changed_test_files(task_plain, ["custom/foo.py"]), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

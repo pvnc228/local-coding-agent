@@ -9,7 +9,14 @@ from typing import Any, Iterable, Mapping
 from ..repository_tools import BoundedRepositoryTools, ToolCancelled, ToolPolicyError
 from ..semantic_linter import lint_patch_in_memory
 from ..task import TaskEnvelope
-from ..validators import _normalize_task_path, apply_patch, check_patch_applies, parse_unified_diff
+from ..test_policy import annotate_test_edits, test_edit_issues
+from ..validators import (
+    _normalize_task_path,
+    _unsafe_link_component,
+    apply_patch,
+    check_patch_applies,
+    parse_unified_diff,
+)
 
 
 def run_post_apply_checks(
@@ -91,7 +98,11 @@ def _file_digest(path: Path) -> str | None:
 def files_snapshot(workspace: str | Path, names: Iterable[str]) -> dict[str, str | None]:
     """Content digests of the declared inputs; missing/unreadable stay explicit."""
     root = Path(workspace)
-    return {name: _file_digest(root / name) for name in sorted(set(names))}
+    resolved = root.resolve()
+    return {
+        name: "unsafe_link" if _unsafe_link_component(resolved, name) else _file_digest(root / name)
+        for name in sorted(set(names))
+    }
 
 
 def record_baseline(workspace: Path, names: Iterable[str]) -> dict[str, tuple[str | None, bytes | None]]:
@@ -108,7 +119,11 @@ def baseline_restored(workspace: Path, baseline: Mapping[str, tuple[str | None, 
 
 def _baseline(workspace: Path, changed: tuple[str, ...]) -> dict[str, tuple[str | None, bytes | None]]:
     records: dict[str, tuple[str | None, bytes | None]] = {}
+    resolved = workspace.resolve()
     for name in changed:
+        if _unsafe_link_component(resolved, name):
+            records[name] = ("unsafe_link", None)
+            continue
         p = workspace / name
         try:
             content = p.read_bytes()
@@ -123,7 +138,10 @@ def _baseline(workspace: Path, changed: tuple[str, ...]) -> dict[str, tuple[str 
 def _restore_line_endings(workspace: Path, baseline: dict[str, tuple[str | None, bytes | None]]) -> None:
     # Git on Windows can alter line endings during a reverse apply. A file whose
     # normalized lines match its baseline gets the exact original bytes back.
+    resolved = workspace.resolve()
     for name, (digest, original_bytes) in baseline.items():
+        if _unsafe_link_component(resolved, name):
+            continue
         p = workspace / name
         if _file_digest(p) == digest or digest is None or original_bytes is None:
             continue
@@ -135,6 +153,9 @@ def _restore_line_endings(workspace: Path, baseline: dict[str, tuple[str | None,
 
 
 def _restored(workspace: Path, baseline: dict[str, tuple[str | None, bytes | None]]) -> bool:
+    resolved = workspace.resolve()
+    if any(_unsafe_link_component(resolved, name) for name in baseline):
+        return False
     return all(_file_digest(workspace / name) == digest for name, (digest, _) in baseline.items())
 
 
@@ -158,26 +179,36 @@ def mediated_apply(
     """
 
     audit = list(audit) if audit is not None else []
+    changed: tuple[str, ...] = ()
+
+    def _fail(
+        kind: str, message: str, *, workspace_state: str = "original"
+    ) -> dict[str, Any]:
+        result = apply_failure(kind, message, audit, workspace_state=workspace_state)
+        annotate_test_edits(result, task, changed)
+        return result
+
     if not isinstance(patch, str) or not patch.strip():
-        return apply_failure("no_patch", "proposal carries no resolved patch", audit)
+        return _fail("no_patch", "proposal carries no resolved patch")
     if not task.checks:
-        return apply_failure(
+        return _fail(
             "apply_requires_checks",
             "applying a non-empty patch requires at least one targeted check",
-            audit,
         )
 
     changed, issues = parse_unified_diff(patch)
     if issues:
-        return apply_failure("patch_parse_failed", "; ".join(issues), audit)
+        return _fail("patch_parse_failed", "; ".join(issues))
     allowed = {_normalize_task_path(name) for name in task.files}
     outside = [name for name in changed if _normalize_task_path(name) not in allowed]
     if outside:
-        return apply_failure(
+        return _fail(
             "patch_outside_scope",
             f"patch touches files outside the declared scope: {', '.join(outside)}",
-            audit,
         )
+    test_issues = test_edit_issues(task, changed)
+    if test_issues:
+        return _fail("test_edits_not_allowed", "; ".join(test_issues))
 
     if expected_snapshot is not None:
         current = files_snapshot(workspace, expected_snapshot)
@@ -185,53 +216,50 @@ def mediated_apply(
             changed_inputs = sorted(
                 name for name in expected_snapshot if current.get(name) != expected_snapshot[name]
             )
-            return apply_failure(
+            return _fail(
                 "stale_workspace",
                 f"workspace inputs changed since the proposal was verified: {', '.join(changed_inputs)}",
-                audit,
             )
 
     try:
         applies, detail = check_patch_applies(workspace, patch)
     except ValueError as error:
-        return apply_failure("apply_policy", str(error), audit)
+        return _fail("apply_policy", str(error))
     if not applies:
-        return apply_failure(
+        return _fail(
             "stale_workspace",
             f"proposal no longer applies cleanly to the workspace: {detail}",
-            audit,
         )
 
     # Semantic linter pre-gate (R18): never mutate the workspace with a
     # patch that introduces syntax errors.
     lint_report = lint_patch_in_memory(str(workspace), patch)
     if not lint_report.valid:
-        return apply_failure(
+        return _fail(
             "semantic_lint_failed",
             "; ".join(lint_report.prescriptions) or "patch failed static analysis",
-            audit,
         )
 
     baseline = _baseline(workspace, changed)
     try:
         tools = BoundedRepositoryTools(workspace, task, cancel_event=cancel_event)
     except (ToolPolicyError, ValueError) as error:
-        return apply_failure("apply_policy", str(error), audit)
+        return _fail("apply_policy", str(error))
 
     applied, apply_detail = apply_patch(workspace, patch)
     if not applied:
         # A failed git apply may still have written part of the patch; compare with the baseline.
         _restore_line_endings(workspace, baseline)
         state = "original" if _restored(workspace, baseline) else "unknown"
-        return apply_failure(
+        return _fail(
             "apply_failed",
             f"patch could not be applied: {apply_detail}",
-            audit,
             workspace_state=state,
         )
     audit.append({"event": "patch_applied"})
 
     result: dict[str, Any] = {"status": "accepted", "checks": [], "risks": [], "audit": audit}
+    annotate_test_edits(result, task, changed)
     try:
         post_checks, post_checks_passed = run_post_apply_checks(
             task, tools, active_cancel=cancel_event, audit=audit

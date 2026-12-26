@@ -9,7 +9,7 @@ from typing import Sequence
 from ..calibration import calibrate_for_model
 from ..controller import Controller
 from ..memory import ModelMemoryManager
-from ..ollama_adapter import OllamaError, build_client
+from ..ollama_adapter import OllamaError, backend_error_payload, build_client
 from ..profiles import get_profile
 from ..benchmark import run_benchmark, write_artifact
 
@@ -152,8 +152,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.workspace,
             max_turns=args.max_turns,
         ).run(task, apply=args.apply)
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, OllamaError) as error:
-        print(json.dumps({"status": "failed", "error": {"kind": "input", "message": str(error)}}, ensure_ascii=False))
+    except OllamaError as error:
+        print(json.dumps(backend_error_payload(error), ensure_ascii=False, indent=2))
+        return 2
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+        print(json.dumps({"status": "failed", "error": {"kind": "input", "message": str(error)}}, ensure_ascii=False, indent=2))
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("status") == "accepted" else 1

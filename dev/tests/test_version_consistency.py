@@ -110,7 +110,8 @@ def test_ci_and_release_workflows_gate_and_publish_the_windows_installer():
     assert "    permissions:\n      contents: read" in python_build_job
     assert "persist-credentials: false" in python_build_job
     assert "python -m build" in python_build_job
-    assert "pip install build twine" in python_build_job
+    assert "pip install build" in python_build_job
+    assert "twine" in python_build_job
     assert "python-release-assets" in python_build_job
     assert "    permissions:\n      contents: write\n      actions: read" in publish_job
     assert "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093" in publish_job

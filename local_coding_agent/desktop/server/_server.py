@@ -11,8 +11,10 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
+from ...profiles import get_profile
+from ...redaction import redact_data
 from ...stats import DelegationStats
 from ...task import TaskEnvelope
 from ._handlers import (
@@ -21,9 +23,41 @@ from ._handlers import (
     detect_relevant_files,
     detect_test_checks,
 )
+from ._models import (
+    DEFAULT_LLAMA_SERVER_ENDPOINT,
+    DEFAULT_OLLAMA_ENDPOINT,
+    configured_llama_server_endpoint,
+    configured_ollama_endpoint,
+    llama_server_env_override,
+    normalize_endpoint,
+    ollama_env_override,
+)
 
 # How often the background task worker polls the store for queued records.
 _TASK_POLL_INTERVAL = 0.3
+# shortcut: raw patch/checks and file paths stay verbatim in workspace JSON so
+# Apply/retry work; transcripts, goals, summaries, errors and check output are masked before save.
+_TASK_STORAGE_PRESERVE_KEYS = frozenset({"patch", "checks", "files", "test_files_policy"})
+_SESSION_STORAGE_PRESERVE_KEYS = frozenset(
+    {"patch", "checks", "files", "test_files", "test_files_policy"}
+)
+
+
+def _make_cancel_event() -> threading.Event:
+    return threading.Event()
+
+
+def _redact_storage_record(
+    record: Mapping[str, Any], preserve_keys: frozenset[str]
+) -> dict[str, Any]:
+    cleaned, redacted = redact_data(dict(record), preserve_keys=preserve_keys)
+    if not isinstance(cleaned, dict):
+        return dict(record)
+    if redacted:
+        prior = record.get("redacted_secrets", 0)
+        base = int(prior) if isinstance(prior, int) and prior > 0 else 0
+        cleaned["redacted_secrets"] = base + redacted
+    return cleaned
 
 
 class PersistenceError(RuntimeError):
@@ -48,6 +82,25 @@ class DesktopServer:
         self._require_loopback(host)
         self.workspace = str(Path(workspace).resolve())
         self.default_profile = default_profile
+        profile_ollama_endpoint = None
+        profile_llama_endpoint = None
+        try:
+            default_profile_obj = get_profile(default_profile)
+        except ValueError:
+            default_profile_obj = None
+        if default_profile_obj is not None:
+            if default_profile_obj.provider == "openai":
+                profile_llama_endpoint = default_profile_obj.endpoint
+            else:
+                profile_ollama_endpoint = default_profile_obj.endpoint
+        self._ollama_env_override = ollama_env_override() is not None
+        self._llama_env_override = llama_server_env_override() is not None
+        self._profile_ollama_endpoint = normalize_endpoint(profile_ollama_endpoint, DEFAULT_OLLAMA_ENDPOINT)
+        self._profile_llama_endpoint = normalize_endpoint(
+            profile_llama_endpoint, DEFAULT_LLAMA_SERVER_ENDPOINT
+        )
+        self.ollama_endpoint = configured_ollama_endpoint(profile_ollama_endpoint)
+        self.llama_server_endpoint = configured_llama_server_endpoint(profile_llama_endpoint)
         self.mutation_token = secrets.token_urlsafe(32)
         self.stats = stats or DelegationStats()
         self.started_at = time.monotonic()
@@ -59,6 +112,7 @@ class DesktopServer:
         self.last_applied_patch: str = ""
         self.last_applied_session_id: str | None = None
         self.last_applied_baseline: dict[str, tuple[str | None, bytes | None]] | None = None
+        self.last_applied_task_id: str | None = None
         self.apply_lock = threading.Lock()
         # ponytail: monotonically-increasing counter drives the hybrid classifier's
         # periodic re-evaluation cadence (classify_mode counter % n_every == 0).
@@ -76,6 +130,7 @@ class DesktopServer:
         self.sessions_lock = threading.Lock()
         # Background task queue (R23): persisted proposal-only delegation jobs.
         self.tasks_file = Path(self.workspace) / ".local_agent_tasks.json"
+        self._legacy_tasks_checked = False
         self.task_queue_lock = threading.Lock()
         self._task_events: dict[str, threading.Event] = {}
         self._task_stop = threading.Event()
@@ -123,14 +178,23 @@ class DesktopServer:
             raise PersistenceError(f"Cannot read session history without data loss: {error}") from error
         if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
             raise PersistenceError("Session history must be a JSON array of objects")
-        return data
+        return [_redact_storage_record(item, _SESSION_STORAGE_PRESERVE_KEYS) for item in data]
 
-    def save_session(self, session: dict[str, Any]) -> None:
+    def sanitize_sessions(self, sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [_redact_storage_record(s, _SESSION_STORAGE_PRESERVE_KEYS) for s in sessions if isinstance(s, dict)]
+
+    def write_sessions(self, sessions: list[dict[str, Any]]) -> None:
+        """Atomic session write with storage redaction; callers hold sessions_lock."""
+        self._atomic_write_json(self.sessions_file, self.sanitize_sessions(sessions)[:50])
+
+    def save_session(self, session: dict[str, Any]) -> dict[str, Any]:
+        stored = _redact_storage_record(session, _SESSION_STORAGE_PRESERVE_KEYS)
         with self.sessions_lock:
             sessions = self._load_sessions_unlocked()
-            sessions = [s for s in sessions if s.get("id") != session.get("id")]
-            sessions.insert(0, session)
-            self._atomic_write_json(self.sessions_file, sessions[:50])
+            sessions = [s for s in sessions if s.get("id") != stored.get("id")]
+            sessions.insert(0, stored)
+            self.write_sessions(sessions)
+        return stored
 
     @staticmethod
     def _atomic_write_json(path: Path, value: Any) -> None:
@@ -152,6 +216,17 @@ class DesktopServer:
             try:
                 data = json.loads(self.tasks_file.read_text(encoding="utf-8"))
                 if isinstance(data, list):
+                    if not self._legacy_tasks_checked:
+                        self._legacy_tasks_checked = True
+                        sanitized = [
+                            _redact_storage_record(t, _TASK_STORAGE_PRESERVE_KEYS)
+                            if isinstance(t, Mapping)
+                            else t
+                            for t in data
+                        ]
+                        if sanitized != data:
+                            self._write_tasks(sanitized)
+                        return sanitized
                     return data
             except Exception:
                 pass
@@ -159,14 +234,23 @@ class DesktopServer:
 
     def _write_tasks(self, tasks: list[dict[str, Any]]) -> None:
         try:
-            self.tasks_file.write_text(json.dumps(tasks[:100], indent=2, ensure_ascii=False), encoding="utf-8")
+            sanitized = [
+                _redact_storage_record(t, _TASK_STORAGE_PRESERVE_KEYS)
+                if isinstance(t, Mapping)
+                else t
+                for t in tasks[:100]
+            ]
+            self.tasks_file.write_text(json.dumps(sanitized, indent=2, ensure_ascii=False), encoding="utf-8")
+            self._legacy_tasks_checked = True
         except Exception:
             pass
 
-    def save_task(self, task: dict[str, Any]) -> None:
+    def save_task(self, task: dict[str, Any]) -> dict[str, Any]:
         tasks = [t for t in self.load_tasks() if t.get("id") != task.get("id")]
         tasks.insert(0, task)
         self._write_tasks(tasks)
+        stored = self.get_task(str(task.get("id")))
+        return stored if stored is not None else _redact_storage_record(task, _TASK_STORAGE_PRESERVE_KEYS)
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         return next((t for t in self.load_tasks() if t.get("id") == task_id), None)
@@ -183,7 +267,8 @@ class DesktopServer:
                 break
         if updated is not None:
             self._write_tasks(tasks)
-        return updated
+            return _redact_storage_record(updated, _TASK_STORAGE_PRESERVE_KEYS)
+        return None
 
     def _recover_interrupted_tasks(self) -> None:
         """Fail records left 'running' by a previous process.
@@ -197,8 +282,10 @@ class DesktopServer:
         if not stuck:
             return
         for record in stuck:
+            now = time.time()
             record["status"] = "failed"
-            record["finished_at"] = time.time()
+            record["finished_at"] = now
+            record["slot_released_at"] = now
             record["error"] = "server restarted while the task was running"
         self._write_tasks(tasks)
 
@@ -222,12 +309,19 @@ class DesktopServer:
                 self._execute_task(record)
             except Exception as error:  # never let the worker thread die
                 with self.task_queue_lock:
-                    self.update_task(record["id"], status="failed", finished_at=time.time(), error=str(error))
+                    now = time.time()
+                    self.update_task(
+                        record["id"],
+                        status="failed",
+                        finished_at=now,
+                        slot_released_at=now,
+                        error=str(error),
+                    )
 
     def _execute_task(self, record: dict[str, Any]) -> None:
         """Run one delegated task proposal-only and store the outcome."""
         task_id = record["id"]
-        cancel_event = threading.Event()
+        cancel_event = _make_cancel_event()
         with self.task_queue_lock:
             current = self.get_task(task_id)
             if current is None or current.get("status") != "queued":
@@ -243,10 +337,12 @@ class DesktopServer:
                 checks = detect_test_checks(self.workspace)
             if not files:
                 with self.task_queue_lock:
+                    now = time.time()
                     self.update_task(
                         task_id,
                         status="failed",
-                        finished_at=time.time(),
+                        finished_at=now,
+                        slot_released_at=now,
                         error={
                             "kind": "needs_context",
                             "message": "No unambiguous existing file scope was provided for this build task.",
@@ -258,6 +354,10 @@ class DesktopServer:
                 goal=record["goal"],
                 files=tuple(files),
                 checks=tuple(checks),
+                allow_test_edits=record.get("allow_test_edits") is True,
+                test_files=tuple(
+                    name for name in (record.get("test_files_policy") or []) if isinstance(name, str) and name
+                ),
             )
             factory = self.controller_factory or build_queue_controller
             controller = factory(
@@ -266,47 +366,63 @@ class DesktopServer:
                 cancel_event=cancel_event,
             )
             result = controller.run(envelope) or {}
-            if cancel_event.is_set():
-                final_status = "cancelled"
-            elif result.get("status") == "accepted":
-                final_status = "accepted"
-            elif result.get("status") == "rejected":
-                final_status = "rejected"
-            else:
-                final_status = "failed"
-            error = result.get("error") or None
-            # Only failed and rejected tasks get a derived reason; a risk or summary on an accepted task is not an error.
-            if not error and final_status in ("failed", "rejected"):
-                risks = result.get("risks")
-                if isinstance(risks, list) and risks:
-                    first_risk = risks[0]
-                    if isinstance(first_risk, dict) and first_risk.get("message"):
-                        error = first_risk.get("message")
-            if not error and final_status in ("failed", "rejected"):
-                val_issues = result.get("validation_issues")
-                if isinstance(val_issues, list) and val_issues:
-                    error = "; ".join(val_issues)
-            if not error and final_status in ("failed", "rejected"):
-                summary = result.get("summary") or ""
-                if summary and summary.strip().lower() != envelope.goal.strip().lower():
-                    error = str(summary)
+            with self.task_queue_lock:
+                if cancel_event.is_set():
+                    final_status = "cancelled"
+                elif result.get("status") == "accepted":
+                    final_status = "accepted"
+                elif result.get("status") == "rejected":
+                    final_status = "rejected"
                 else:
-                    error = f"Task ended with status {result.get('status', final_status)}"
-            with self.task_queue_lock:
-                self.update_task(
-                    task_id,
-                    status=final_status,
-                    finished_at=time.time(),
-                    files=files,
-                    summary=str(result.get("summary") or ""),
-                    patch=str(result.get("patch") or ""),
-                    checks_results=result.get("checks") if isinstance(result.get("checks"), list) else [],
-                    error=error,
-                )
+                    final_status = "failed"
+                error = result.get("error") or None
+                # Only failed and rejected tasks get a derived reason; a risk or summary on an accepted task is not an error.
+                if not error and final_status in ("failed", "rejected"):
+                    risks = result.get("risks")
+                    if isinstance(risks, list) and risks:
+                        first_risk = risks[0]
+                        if isinstance(first_risk, dict) and first_risk.get("message"):
+                            error = first_risk.get("message")
+                if not error and final_status in ("failed", "rejected"):
+                    val_issues = result.get("validation_issues")
+                    if isinstance(val_issues, list) and val_issues:
+                        error = "; ".join(val_issues)
+                if not error and final_status in ("failed", "rejected"):
+                    summary = result.get("summary") or ""
+                    if summary and summary.strip().lower() != envelope.goal.strip().lower():
+                        error = str(summary)
+                    else:
+                        error = f"Task ended with status {result.get('status', final_status)}"
+                now = time.time()
+                result_checks = result.get("checks") if isinstance(result.get("checks"), list) else []
+                result_test_files = result.get("test_files")
+                result_redacted = result.get("redacted_secrets")
+                task_fields: dict[str, Any] = {
+                    "status": final_status,
+                    "finished_at": now,
+                    "slot_released_at": now,
+                    "files": files,
+                    "summary": str(result.get("summary") or ""),
+                    "patch": str(result.get("patch") or ""),
+                    "checks_results": result_checks,
+                    "error": error,
+                    "test_edits": result.get("test_edits") is True,
+                    "test_files": [
+                        str(name) for name in result_test_files if isinstance(name, str) and name
+                    ] if isinstance(result_test_files, list) else [],
+                }
+                if isinstance(result_redacted, int) and result_redacted > 0:
+                    prior = record.get("redacted_secrets", 0)
+                    base = int(prior) if isinstance(prior, int) and prior > 0 else 0
+                    task_fields["redacted_secrets"] = base + result_redacted
+                self.update_task(task_id, **task_fields)
         except Exception as error:
-            status = "cancelled" if cancel_event.is_set() else "failed"
             with self.task_queue_lock:
-                self.update_task(task_id, status=status, finished_at=time.time(), error=str(error))
+                status = "cancelled" if cancel_event.is_set() else "failed"
+                now = time.time()
+                self.update_task(
+                    task_id, status=status, finished_at=now, slot_released_at=now, error=str(error)
+                )
         finally:
             with self.task_queue_lock:
                 self._task_events.pop(task_id, None)

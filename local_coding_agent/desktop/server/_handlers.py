@@ -16,7 +16,7 @@ from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import unquote, urlparse
 
 from ... import help_docs
@@ -27,14 +27,20 @@ from ...memory import ModelMemoryManager
 from ...model_scanner import discover_llama_server_binary, get_live_system_path
 from ...ollama_adapter import OllamaError, build_client
 from ...profiles import ModelProfile, get_profile, list_profiles
+from ...redaction import redact_result
 from ...task import TaskEnvelope
 from ...validators import apply_patch, parse_unified_diff
 from ...vram_fit import ContextFit, fit_context, kv_bytes_per_token, read_gguf_ctx_params
 from ..ui import render_desktop_html
 from ._models import (
+    DEFAULT_LLAMA_SERVER_ENDPOINT,
+    DEFAULT_OLLAMA_ENDPOINT,
     _classify_backend_error,
     discover_local_ollama_models,
+    endpoint_host_port,
+    endpoint_with_port,
     find_discovered_gguf,
+    normalize_endpoint,
     resolve_model_profile,
     select_available_profile,
 )
@@ -57,6 +63,16 @@ _MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
 _MAX_BODY_READ_CHUNK = 64 * 1024
 _MAX_REJECTED_BODY_DRAIN = 64 * 1024
 _REQUEST_BODY_IDLE_TIMEOUT = 2.0
+# Default ports come from the backend endpoint constants (single source of truth).
+def _default_port_from_endpoint(endpoint: str) -> int:
+    port = urlparse(endpoint).port
+    if port is None:
+        raise ValueError(f"default endpoint must include an explicit port: {endpoint}")
+    return port
+
+
+_DEFAULT_OLLAMA_PORT = _default_port_from_endpoint(DEFAULT_OLLAMA_ENDPOINT)
+_DEFAULT_LLAMA_SERVER_PORT = _default_port_from_endpoint(DEFAULT_LLAMA_SERVER_ENDPOINT)
 
 
 class _RequestBodyError(ValueError):
@@ -84,12 +100,197 @@ def build_queue_controller(profile_name: str, workspace_str: str, cancel_event: 
     return Controller(client, workspace_str, cancel_event=cancel_event)
 
 
+def _task_backend(profile_name: str) -> str | None:
+    """Map a configured profile name to its backend; unknown names stay unknown."""
+    try:
+        profile = get_profile(profile_name)
+    except ValueError:
+        return None
+    provider = getattr(profile, "provider", None)
+    if provider == "openai":
+        return "llama_server"
+    return str(provider) if provider else None
+
+
+def _parse_test_edit_policy(
+    data: Mapping[str, Any],
+) -> tuple[bool, tuple[str, ...], str | None]:
+    allow_test_edits = data.get("allow_test_edits", False)
+    if type(allow_test_edits) is not bool:
+        return False, (), "allow_test_edits must be a boolean"
+    test_files = data.get("test_files", [])
+    if (
+        isinstance(test_files, str)
+        or not isinstance(test_files, list)
+        or not all(isinstance(name, str) and name.strip() for name in test_files)
+    ):
+        return False, (), "test_files must be a list of non-empty strings"
+    return allow_test_edits, tuple(test_files), None
+
+
+def _validate_test_files(test_files: tuple[str, ...]) -> str | None:
+    if not test_files:
+        return None
+    try:
+        TaskEnvelope._validate_paths(test_files, "task test_file")
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def _new_task_record(
+    *,
+    goal: str,
+    files: list[Any],
+    checks: list[Any],
+    profile_name: str,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "id": f"task-{uuid.uuid4().hex[:12]}",
+        "goal": goal.strip(),
+        "files": [str(f) for f in files],
+        "checks": [str(c) for c in checks],
+        "profile": profile_name,
+        "backend": _task_backend(profile_name),
+        "status": "queued",
+        "created_at": time.time(),
+        "started_at": None,
+        "finished_at": None,
+        "summary": "",
+        "patch": "",
+        "checks_results": [],
+        "error": "",
+        "cancel_requested_at": None,
+        "slot_released_at": None,
+    }
+    if extra:
+        record.update(extra)
+    return record
+
+
+def _present_task(record: Mapping[str, Any], queue_position: int | None = None) -> dict[str, Any]:
+    """Add observed stage/slot fields without inventing outcomes."""
+    presented = dict(record)
+    status = str(record.get("status") or "")
+    started = record.get("started_at") is not None
+    cancel_mode = record.get("cancel_mode")
+    cancelling = status == "running" and record.get("cancel_requested_at") is not None
+    if status == "queued":
+        stage, slot = "queued", "waiting"
+    elif status == "running":
+        stage, slot = ("cancelling" if cancelling else "running"), "held"
+    elif status == "accepted":
+        has_patch = bool(str(record.get("patch") or "").strip())
+        outcome = record.get("outcome")
+        if has_patch and outcome == "applied":
+            stage = "applied"
+        elif has_patch and outcome == "rolled_back":
+            stage = "rolled_back"
+        elif has_patch and outcome == "unknown":
+            stage = "apply_unknown"
+        elif has_patch:
+            stage = "awaiting_verification"
+        else:
+            stage = "completed"
+        slot = "released" if started else "unknown"
+    elif status in ("failed", "rejected"):
+        stage, slot = status, ("released" if started else "unknown")
+    elif status == "cancelled":
+        if cancel_mode == "queued" or not started:
+            stage, slot = "cancelled_queued", "not_acquired"
+        else:
+            stage, slot = "cancelled_running", "released"
+    else:
+        stage, slot = (status or "unknown"), "unknown"
+    presented["stage"] = stage
+    presented["slot"] = slot
+    presented["cancelling"] = cancelling
+    if queue_position is not None:
+        presented["queue_position"] = queue_position
+    return presented
+
+
+def _present_task_list(tasks: list[Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    records = [t for t in tasks if isinstance(t, Mapping)]
+    # Worker takes the oldest queued record first (newest-first store -> reversed).
+    queued_ids = [str(t.get("id")) for t in reversed(records) if t.get("status") == "queued" and t.get("id")]
+    positions = {task_id: index + 1 for index, task_id in enumerate(queued_ids)}
+    running = next((t for t in records if t.get("status") == "running"), None)
+    presented = [_present_task(t, positions.get(str(t.get("id")))) for t in records]
+    queue = {
+        "running": running.get("id") if running else None,
+        "queued": queued_ids,
+        "slot": "held" if running else "free",
+    }
+    return presented, queue
+
+
 class DesktopRequestHandler(BaseHTTPRequestHandler):
     """HTTP request handler serving the Desktop UI and REST endpoints."""
 
     @property
     def server_inst(self) -> Any:
         return getattr(self.server, "desktop_server", self.server)
+
+    def _ollama_endpoint(self) -> str:
+        return normalize_endpoint(
+            getattr(self.server_inst, "ollama_endpoint", None), DEFAULT_OLLAMA_ENDPOINT
+        )
+
+    def _llama_server_endpoint(self) -> str:
+        return normalize_endpoint(
+            getattr(self.server_inst, "llama_server_endpoint", None), DEFAULT_LLAMA_SERVER_ENDPOINT
+        )
+
+    def _backend_url(self, backend: str, path: str) -> str:
+        base = self._ollama_endpoint() if backend == "ollama" else self._llama_server_endpoint()
+        return f"{base}{path}"
+
+    def _effective_profile_endpoint(self, profile: ModelProfile | None) -> str | None:
+        if profile is None:
+            return None
+        provider = getattr(profile, "provider", None)
+        if provider == "openai":
+            configured = self._llama_server_endpoint()
+            profile_endpoint = normalize_endpoint(
+                getattr(profile, "endpoint", None), DEFAULT_LLAMA_SERVER_ENDPOINT
+            )
+            base = normalize_endpoint(
+                getattr(self.server_inst, "_profile_llama_endpoint", None),
+                DEFAULT_LLAMA_SERVER_ENDPOINT,
+            )
+            override_active = bool(
+                getattr(self.server_inst, "_llama_env_override", False)
+                or configured != base
+            )
+        elif provider == "ollama":
+            configured = self._ollama_endpoint()
+            profile_endpoint = normalize_endpoint(
+                getattr(profile, "endpoint", None), DEFAULT_OLLAMA_ENDPOINT
+            )
+            base = normalize_endpoint(
+                getattr(self.server_inst, "_profile_ollama_endpoint", None),
+                DEFAULT_OLLAMA_ENDPOINT,
+            )
+            override_active = bool(
+                getattr(self.server_inst, "_ollama_env_override", False)
+                or configured != base
+            )
+        else:
+            return getattr(profile, "endpoint", None)
+        return configured if override_active else profile_endpoint
+
+    def _apply_server_endpoint(self, profile: ModelProfile | None) -> ModelProfile | None:
+        if profile is None:
+            return None
+        endpoint = self._effective_profile_endpoint(profile)
+        if endpoint and getattr(profile, "endpoint", None) != endpoint:
+            return replace(profile, endpoint=endpoint)
+        return profile
+
+    def _resolve_profile(self, profile_name: Any) -> ModelProfile | None:
+        return self._apply_server_endpoint(resolve_model_profile(profile_name))
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -176,8 +377,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._handle_chat()
         elif path in {"/api/delegate", "/delegate"}:
             self._handle_delegate()
-        elif path in {"/api/tasks", "/tasks"}:
+        elif path in {"/api/tasks", "/tasks", "/api/tasks/submit", "/tasks/submit"}:
             self._handle_tasks_submit()
+        elif path in {"/api/tasks/retry", "/tasks/retry"}:
+            self._handle_tasks_retry()
         elif path in {"/api/tasks/cancel", "/tasks/cancel"}:
             self._handle_tasks_cancel()
         elif path in {"/api/apply", "/apply"}:
@@ -379,9 +582,11 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-        # Check server endpoints with loading / ready distinction
-        ollama_online, ollama_status = self._probe_server_status("http://127.0.0.1:11434/api/tags")
-        llama_online, llama_status = self._probe_server_status("http://127.0.0.1:8080/v1/models")
+        # Check configured server endpoints with loading / ready distinction
+        ollama_endpoint = self._ollama_endpoint()
+        llama_endpoint = self._llama_server_endpoint()
+        ollama_online, ollama_status = self._probe_server_status(f"{ollama_endpoint}/api/tags")
+        llama_online, llama_status = self._probe_server_status(f"{llama_endpoint}/v1/models")
 
         # 1. First priority: real hardware readings from nvidia-smi.  Missing
         # telemetry is an unknown, never a synthetic 16 GiB "System GPU".
@@ -405,7 +610,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         # capacity and percentage fields.
         if not gpu_telemetry and ollama_online:
             try:
-                client = build_client(get_profile(self.server_inst.default_profile))
+                client = build_client(
+                    self._apply_server_endpoint(get_profile(self.server_inst.default_profile))
+                )
                 snap = ModelMemoryManager(client).snapshot()
                 if snap.is_supported:
                     vram_info["loaded_models"] = [
@@ -436,11 +643,11 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             "git_branch": branch,
             "profile": self.server_inst.default_profile,
             "servers": {
-                "ollama": {"online": ollama_online, "status": ollama_status, "endpoint": "http://127.0.0.1:11434"},
+                "ollama": {"online": ollama_online, "status": ollama_status, "endpoint": ollama_endpoint},
                 "llama_server": {
                     "online": llama_online,
                     "status": llama_status,
-                    "endpoint": "http://127.0.0.1:8080",
+                    "endpoint": llama_endpoint,
                     "requested_ctx": self.server_inst.llama_num_ctx,
                     "effective_ctx": self.server_inst.llama_effective_ctx,
                 },
@@ -469,16 +676,18 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 "name": name,
                 "model": prof.model,
                 "provider": prof.provider,
-                "endpoint": prof.endpoint,
+                "endpoint": self._effective_profile_endpoint(prof),
                 "num_ctx": prof.num_ctx,
                 "policy_context_cap": prof.max_context_length,
                 "model_context_limit": prof.model_context_limit,
             })
 
-        ollama_online, _ = self._probe_server_status("http://127.0.0.1:11434/api/tags")
-        ollama_models = discover_local_ollama_models()
+        ollama_endpoint = self._ollama_endpoint()
+        llama_endpoint = self._llama_server_endpoint()
+        ollama_online, _ = self._probe_server_status(f"{ollama_endpoint}/api/tags")
+        ollama_models = discover_local_ollama_models(ollama_endpoint)
 
-        llama_online, _ = self._probe_server_status("http://127.0.0.1:8080/v1/models")
+        llama_online, _ = self._probe_server_status(f"{llama_endpoint}/v1/models")
         llama_models = self._list_llama_model_ids() if llama_online else []
 
         from ...model_scanner import get_model_registry
@@ -488,8 +697,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             "profiles": profiles_data,
             "active_profile": self.server_inst.default_profile,
             "backends": {
-                "ollama": {"online": ollama_online, "endpoint": "http://127.0.0.1:11434", "models": ollama_models},
-                "llama_server": {"online": llama_online, "endpoint": "http://127.0.0.1:8080", "models": llama_models},
+                "ollama": {"online": ollama_online, "endpoint": ollama_endpoint, "models": ollama_models},
+                "llama_server": {"online": llama_online, "endpoint": llama_endpoint, "models": llama_models},
                 "local_gguf": {"models": discovered_ggufs},
             },
         })
@@ -612,15 +821,20 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             "plan",
             "test_evidence",
             "files",
+            "test_edits",
+            "test_files",
+            "redacted_secrets",
+            "allow_test_edits",
+            "test_files_policy",
         ):
             if key in data:
                 session[key] = data[key]
         try:
-            self.server_inst.save_session(session)
+            stored = self.server_inst.save_session(session)
         except Exception as error:
             self._send_json({"status": "failed", "persisted": False, "error": str(error)})
             return
-        self._send_json({"status": "created", "persisted": True, "session": session})
+        self._send_json({"status": "created", "persisted": True, "session": stored})
 
     def _save_chat_session(
         self,
@@ -656,6 +870,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             session["rejection"] = response["rejection"]
         if response.get("error"):
             session["error"] = response["error"]
+        for key in ("test_edits", "test_files", "redacted_secrets", "allow_test_edits", "test_files_policy"):
+            if key in response:
+                session[key] = response[key]
         if "workspace_state" in response:
             session["workspace_state"] = response["workspace_state"]
         if "rolled_back" in response:
@@ -663,8 +880,13 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         if "outcome" in response:
             session["outcome"] = response["outcome"]
         try:
-            self.server_inst.save_session(session)
+            stored = self.server_inst.save_session(session)
             response["persisted"] = True
+            if stored.get("redacted_secrets"):
+                response["redacted_secrets"] = max(
+                    int(response.get("redacted_secrets", 0) or 0),
+                    int(stored["redacted_secrets"]),
+                )
         except Exception as error:
             response["persisted"] = False
             response["persistence_error"] = str(error)
@@ -711,6 +933,13 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             "message": "server started but not ready yet",
         }
 
+    def _ollama_env(self, endpoint: str | None = None) -> dict[str, str]:
+        env = os.environ.copy()
+        host, port = endpoint_host_port(endpoint or self._ollama_endpoint(), _DEFAULT_OLLAMA_PORT)
+        host_part = f"[{host}]" if ":" in host else host
+        env["OLLAMA_HOST"] = f"{host_part}:{port}"
+        return env
+
     def _handle_server_start(self) -> None:
         data = self._read_json_body()
         backend = data.get("backend", "ollama")
@@ -728,24 +957,32 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     [ollama_bin, "serve"],
                     stdout=log_handle,
                     stderr=log_handle,
+                    env=self._ollama_env(),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 log_handle.close()
                 self.server_inst.spawned_processes["ollama"] = proc
-                result = self._wait_for_ready("http://127.0.0.1:11434/api/tags", proc, "ollama")
+                result = self._wait_for_ready(self._backend_url("ollama", "/api/tags"), proc, "ollama")
                 if result.get("status") == "started":
-                    self._send_json({"status": "started", "backend": "ollama", "pid": proc.pid})
+                    self._send_json({
+                        "status": "started",
+                        "backend": "ollama",
+                        "pid": proc.pid,
+                        "endpoint": self._ollama_endpoint(),
+                    })
                 else:
                     self._send_json(result)
             except Exception as error:
                 self._send_json({"status": "failed", "error": f"{error}\nLog tail:\n{self._read_log_tail('ollama')}"})
 
         elif backend in ("llama_server", "llama.cpp"):
-            if self._probe_models_loaded("http://127.0.0.1:8080/v1/models"):
+            llama_url = self._backend_url("llama_server", "/v1/models")
+            llama_endpoint = self._llama_server_endpoint()
+            if self._probe_models_loaded(llama_url):
                 self._send_json({
                     "status": "already_running",
                     "backend": "llama_server",
-                    "endpoint": "http://127.0.0.1:8080",
+                    "endpoint": llama_endpoint,
                 })
                 return
 
@@ -760,9 +997,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 })
                 return
 
-            self._kill_llama_on_port(8080)
+            host, port = endpoint_host_port(llama_endpoint, _DEFAULT_LLAMA_SERVER_PORT)
+            self._kill_llama_on_port(port)
             gguf_path = self._find_gguf_model(model_path)
-            cmd = [llama_bin, "--port", "8080"]
+            cmd = [llama_bin, "--host", host, "--port", str(port)]
             if gguf_path:
                 alias = Path(gguf_path).stem
                 cmd.extend(["-m", gguf_path, "-c", str(self.server_inst.llama_num_ctx), "--alias", alias])
@@ -782,7 +1020,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 if gguf_path:
                     result = self._wait_for_model_loaded(proc, "llama_server")
                 else:
-                    result = self._wait_for_ready("http://127.0.0.1:8080/v1/models", proc, "llama_server")
+                    result = self._wait_for_ready(llama_url, proc, "llama_server")
                 if result.get("status") == "started":
                     self._send_json({
                         "status": "started",
@@ -790,6 +1028,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                         "pid": proc.pid,
                         "bin": llama_bin,
                         "model": gguf_path or "unspecified",
+                        "endpoint": llama_endpoint,
                     })
                 else:
                     self._send_json(result)
@@ -810,9 +1049,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 ollama_bin = str(appdata_ollama)
         return ollama_bin
 
-    def _ensure_ollama_running(self) -> bool:
+    def _ensure_ollama_running(self, endpoint: str | None = None) -> bool:
         """Start ollama serve if offline; return True when the API is reachable."""
-        online, _ = self._probe_server_status("http://127.0.0.1:11434/api/tags")
+        target = normalize_endpoint(endpoint or self._ollama_endpoint(), DEFAULT_OLLAMA_ENDPOINT)
+        online, _ = self._probe_server_status(f"{target}/api/tags")
         if online:
             return True
         ollama_bin = self._find_ollama_bin()
@@ -824,13 +1064,14 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 [ollama_bin, "serve"],
                 stdout=log_handle,
                 stderr=log_handle,
+                env=self._ollama_env(target),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             log_handle.close()
             self.server_inst.spawned_processes["ollama"] = proc
         except Exception:
             return False
-        result = self._wait_for_ready("http://127.0.0.1:11434/api/tags", proc, "ollama")
+        result = self._wait_for_ready(f"{target}/api/tags", proc, "ollama")
         return result.get("status") == "started"
 
     def _find_gguf_model(self, custom: str | None = None) -> str | None:
@@ -926,7 +1167,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                             name=gguf.get("display_name") or model_name,
                             model=gguf.get("display_name") or model_name,
                             provider="openai",
-                            endpoint="http://127.0.0.1:8080",
+                            endpoint=self._llama_server_endpoint(),
                             num_ctx=self.server_inst.llama_num_ctx,
                         )
                         build_client(warmup).complete("warmup", system="warmup", max_tokens=1)
@@ -944,11 +1185,14 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(result)
                 return
 
-            prof = resolve_model_profile(model_name)
+            prof = self._resolve_profile(model_name)
             client = build_client(prof)
             if prof.provider == "ollama":
-                if not self._ensure_ollama_running():
-                    self._send_json({"status": "failed", "error": "Ollama (port 11434) could not be started. Start it manually or check PATH."})
+                if not self._ensure_ollama_running(prof.endpoint):
+                    self._send_json({
+                        "status": "failed",
+                        "error": f"Ollama ({prof.endpoint}) could not be started. Start it manually or check PATH.",
+                    })
                     return
                 if hasattr(client, "_request_json"):
                     try:
@@ -963,7 +1207,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                     if isinstance(m, dict) and "name" in m:
                                         avail.add(m["name"])
                             except Exception:
-                                avail = set(discover_local_ollama_models())
+                                avail = set(discover_local_ollama_models(prof.endpoint))
                             alt = next((c for c in candidates if c in avail), None)
                             if alt is None:
                                 raise
@@ -985,7 +1229,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             kind = _classify_backend_error(error)
             if kind == "offline":
                 is_llama = prof.provider == "openai"
-                backend_name = "llama-server (port 8080)" if is_llama else "Ollama (port 11434)"
+                backend_name = (
+                    f"llama-server ({prof.endpoint})" if is_llama else f"Ollama ({prof.endpoint})"
+                )
                 self._send_json({"status": "failed", "error": f"{backend_name} is OFFLINE. Start it in Local Inference Servers."})
             else:
                 self._send_json({"status": "failed", "error": str(error)})
@@ -1033,12 +1279,14 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     "Add your llama-server directory to PATH or set LLAMA_SERVER_PATH."
                 ),
             }
+        llama_host, llama_port = endpoint_host_port(self._llama_server_endpoint(), _DEFAULT_LLAMA_SERVER_PORT)
         if effective_ctx is not None:
             self.server_inst.llama_num_ctx = max(512, int(effective_ctx))
         self._stop_backend("llama_server")
-        self._kill_llama_on_port(8080)
+        self._kill_llama_on_port(llama_port)
         cmd = [
-            llama_bin, "--port", "8080", "-m", gguf_path,
+            llama_bin, "--host", llama_host, "--port", str(llama_port),
+            "-m", gguf_path,
             "-c", str(self.server_inst.llama_num_ctx), "--alias", model_label,
         ]
         try:
@@ -1055,7 +1303,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self.server_inst.llama_gguf_label = model_label
             result = self._wait_for_model_loaded(proc, "llama_server")
             if result.get("status") == "started":
-                effective = self._read_effective_ctx()
+                effective = self._read_effective_ctx(port=llama_port)
                 self.server_inst.llama_effective_ctx = effective
                 if effective is not None and effective != self.server_inst.llama_num_ctx:
                     readback = (
@@ -1128,8 +1376,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
     def _wait_for_model_loaded(self, proc: subprocess.Popen, backend: str, timeout: float = 90.0) -> dict:
         """Wait until llama-server actually exposes a loaded model in /v1/models."""
         deadline = time.monotonic() + timeout
+        models_url = self._backend_url("llama_server", "/v1/models")
         while time.monotonic() < deadline:
-            if self._probe_models_loaded("http://127.0.0.1:8080/v1/models"):
+            if self._probe_models_loaded(models_url):
                 return {"ok": True, "status": "started"}
             if proc.poll() is not None:
                 return {
@@ -1159,7 +1408,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         models = data.get("data") or data.get("models") or []
         return isinstance(models, list) and len(models) > 0
 
-    def _read_effective_ctx(self, port: int = 8080) -> int | None:
+    def _read_effective_ctx(self, port: int | None = None) -> int | None:
         """Read back the context window llama-server actually serves (/props).
 
         llama-server may silently clamp ``-c`` to the model's native context
@@ -1167,7 +1416,17 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         None when /props is unavailable (older builds, external servers).
         """
         try:
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/props")
+            configured = (
+                self._llama_server_endpoint()
+                if self is not None
+                else DEFAULT_LLAMA_SERVER_ENDPOINT
+            )
+            base = (
+                endpoint_with_port(configured, port)
+                if port is not None
+                else configured
+            )
+            req = urllib.request.Request(f"{base}/props")
             with urllib.request.urlopen(req, timeout=2.0) as resp:
                 if resp.status != 200:
                     return None
@@ -1180,7 +1439,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
     def _list_llama_model_ids(self) -> list[str]:
         """Model ids currently served by llama-server /v1/models ([] if offline)."""
         try:
-            req = urllib.request.Request("http://127.0.0.1:8080/v1/models")
+            req = urllib.request.Request(self._backend_url("llama_server", "/v1/models"))
             with urllib.request.urlopen(req, timeout=0.5) as resp:
                 if resp.status != 200:
                     return []
@@ -1197,7 +1456,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             return []
 
     def _list_ollama_model_tags(self) -> list[str]:
-        return discover_local_ollama_models()
+        return discover_local_ollama_models(self._ollama_endpoint())
 
     def _resolve_v1_target(self, model_id: str) -> tuple[str, int] | None:
         """Map a requested model id to the local backend that serves it.
@@ -1205,12 +1464,13 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         Resident llama-server wins when the id matches (or is unspecified);
         exact Ollama tag match otherwise; None means no local backend serves it.
         """
-        if self._probe_server_status("http://127.0.0.1:8080/v1/models")[0]:
+        llama_endpoint = self._llama_server_endpoint()
+        if self._probe_server_status(f"{llama_endpoint}/v1/models")[0]:
             llama_ids = self._list_llama_model_ids()
             if not model_id or model_id in llama_ids:
-                return ("127.0.0.1", 8080)
+                return endpoint_host_port(llama_endpoint, _DEFAULT_LLAMA_SERVER_PORT)
         if model_id and model_id in self._list_ollama_model_tags():
-            return ("127.0.0.1", 11434)
+            return endpoint_host_port(self._ollama_endpoint(), _DEFAULT_OLLAMA_PORT)
         return None
 
     def _handle_v1_models(self) -> None:
@@ -1376,7 +1636,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "failed", "error": "model name required"})
             return
         try:
-            client = build_client(resolve_model_profile(self.server_inst.default_profile))
+            client = build_client(self._resolve_profile(self.server_inst.default_profile))
             manager = ModelMemoryManager(client)
             snap = manager.unload_model(model_name)
             self._send_json({"status": "unloaded", "model": model_name, "remaining": [m.name for m in snap.models]})
@@ -1385,7 +1645,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_model_unload_all(self) -> None:
         try:
-            client = build_client(resolve_model_profile(self.server_inst.default_profile))
+            client = build_client(self._resolve_profile(self.server_inst.default_profile))
             manager = ModelMemoryManager(client)
             snap = manager.unload_all()
             stopped = []
@@ -1471,9 +1731,24 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
     def _handle_chat(self) -> None:
         data = self._read_json_body()
         prompt = str(data.get("prompt", "")).strip()
-        profile_name = data.get("profile", self.server_inst.default_profile)
-        if profile_name == self.server_inst.default_profile:
-            profile_name = select_available_profile(profile_name)
+        raw_profile = data.get("profile")
+        if raw_profile is not None and not isinstance(raw_profile, str):
+            self._send_json({"status": "failed", "error": "profile must be a string"})
+            return
+        if raw_profile is None or not raw_profile.strip():
+            # Only an omitted profile falls back to an available local model;
+            # an explicit profile name must stay exact and deterministic.
+            profile_name = select_available_profile(self.server_inst.default_profile)
+        else:
+            profile_name = raw_profile.strip()
+        allow_test_edits, task_test_files, policy_error = _parse_test_edit_policy(data)
+        if policy_error:
+            self._send_json({"status": "failed", "error": policy_error})
+            return
+        path_error = _validate_test_files(task_test_files)
+        if path_error:
+            self._send_json({"status": "failed", "error": path_error})
+            return
         files = data.get("files") or []
         checks = data.get("checks") or []
         requested_ctx = data.get("num_ctx")
@@ -1548,7 +1823,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             try:
                 from ...plan_mode import PlanArtifact
                 from ...controller import Controller
-                profile = resolve_model_profile(profile_name)
+                profile = self._resolve_profile(profile_name)
                 profile, ctx_error = self._apply_ctx_override(profile, requested_ctx)
                 if ctx_error:
                     self._send_json({"status": "failed", "error": ctx_error})
@@ -1559,6 +1834,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     goal=prompt,
                     files=tuple(files),
                     checks=tuple(checks),
+                    allow_test_edits=allow_test_edits,
+                    test_files=task_test_files,
                 )
                 # Read-only enforcement at the tool-policy layer: block the two
                 # tools that mutate the workspace so plan mode cannot patch.
@@ -1656,7 +1933,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         )
         if is_small_talk:
             try:
-                profile = resolve_model_profile(profile_name)
+                profile = self._resolve_profile(profile_name)
                 profile, ctx_error = self._apply_ctx_override(profile, requested_ctx)
                 if ctx_error:
                     self._send_json({"status": "failed", "error": ctx_error})
@@ -1697,7 +1974,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         # the controller.
         if selected_mode in ("chat", "hybrid") and classify_fast(prompt) == "chat" and files:
             try:
-                profile = resolve_model_profile(profile_name)
+                profile = self._resolve_profile(profile_name)
                 profile, ctx_error = self._apply_ctx_override(profile, requested_ctx)
                 if ctx_error:
                     self._send_json({"status": "failed", "error": ctx_error})
@@ -1765,7 +2042,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         # already got the file-aware answer.
         if mode == "chat":
             try:
-                profile = resolve_model_profile(profile_name)
+                profile = self._resolve_profile(profile_name)
                 profile, ctx_error = self._apply_ctx_override(profile, requested_ctx)
                 if ctx_error:
                     self._send_json({"status": "failed", "error": ctx_error}, HTTPStatus.BAD_REQUEST)
@@ -1800,16 +2077,22 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(response)
             return
 
-        task = TaskEnvelope(
-            id=task_id,
-            goal=prompt,
-            files=tuple(files),
-            checks=tuple(checks),
-        )
+        try:
+            task = TaskEnvelope(
+                id=task_id,
+                goal=prompt,
+                files=tuple(files),
+                checks=tuple(checks),
+                allow_test_edits=allow_test_edits,
+                test_files=task_test_files,
+            )
+        except ValueError as task_error:
+            self._send_json({"status": "failed", "error": f"Invalid task: {task_error}"})
+            return
 
         try:
             from ...controller import Controller
-            profile = resolve_model_profile(profile_name)
+            profile = self._resolve_profile(profile_name)
             profile, ctx_error = self._apply_ctx_override(profile, requested_ctx)
             if ctx_error:
                 self._send_json({"status": "failed", "error": ctx_error})
@@ -1865,6 +2148,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 elif isinstance(err_obj, str):
                     rejection_reason = err_obj
 
+            result_test_files = result.get("test_files")
             response = {
                 "status": result.get("status", "completed"),
                 "mode": mode,
@@ -1878,6 +2162,19 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 "testResult": test_res,
                 "checks": check_evidence,
                 "message": friendly or f"Task processed for '{prompt}'.",
+                "test_edits": result.get("test_edits") is True,
+                "test_files": (
+                    [str(name) for name in result_test_files if isinstance(name, str) and name]
+                    if isinstance(result_test_files, list)
+                    else []
+                ),
+                "redacted_secrets": (
+                    int(result.get("redacted_secrets") or 0)
+                    if isinstance(result.get("redacted_secrets"), int)
+                    else 0
+                ),
+                "allow_test_edits": allow_test_edits,
+                "test_files_policy": list(task_test_files),
             }
             if rejection_reason:
                 response["rejection"] = rejection_reason
@@ -1893,7 +2190,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             kind = _classify_backend_error(error)
             if kind == "offline":
                 is_llama = profile.provider == "openai"
-                server_name = "llama-server on port 8080" if is_llama else "Ollama on port 11434"
+                endpoint = profile.endpoint
+                server_name = f"llama-server ({endpoint})" if is_llama else f"Ollama ({endpoint})"
                 prescript = f"Local backend server ({server_name}) is currently OFFLINE. Click 'Load model and start' or launch your local engine."
                 self._send_json({"status": "failed", "error": prescript, "offline_server": "llama_server" if is_llama else "ollama"})
             else:
@@ -1908,7 +2206,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         try:
             from ...controller import Controller
             task = TaskEnvelope.from_mapping(raw_task)
-            profile = resolve_model_profile(profile_name)
+            profile = self._resolve_profile(profile_name)
             client = build_client(profile)
             controller = Controller(client, self.server_inst.workspace)
             result = controller.run(task, apply=apply_flag)
@@ -1931,53 +2229,194 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(checks, list) or not all(isinstance(c, str) and c for c in checks):
             self._send_json({"status": "failed", "error": "checks must be a list of non-empty strings"})
             return
-        record = {
-            "id": f"task-{uuid.uuid4().hex[:12]}",
-            "goal": goal.strip(),
-            "files": [str(f) for f in files],
-            "checks": [str(c) for c in checks],
-            "profile": str(data.get("profile") or server.default_profile),
-            "status": "queued",
-            "created_at": time.time(),
-            "started_at": None,
-            "finished_at": None,
-            "summary": "",
-            "patch": "",
-            "checks_results": [],
-            "error": "",
-        }
+        profile_name = str(data.get("profile") or server.default_profile)
+        allow_test_edits, task_test_files, policy_error = _parse_test_edit_policy(data)
+        if policy_error:
+            self._send_json({"status": "failed", "error": policy_error})
+            return
+        path_error = _validate_test_files(task_test_files)
+        if path_error:
+            self._send_json({"status": "failed", "error": path_error})
+            return
+        record = _new_task_record(
+            goal=goal,
+            files=files,
+            checks=checks,
+            profile_name=profile_name,
+            extra={
+                "allow_test_edits": allow_test_edits,
+                "test_files_policy": list(task_test_files),
+            },
+        )
         with server.task_queue_lock:
-            server.save_task(record)
-        self._send_json({"status": "queued", "task": record})
+            stored = server.save_task(record)
+        self._send_json({"status": "queued", "task": _present_task(stored)})
 
     def _handle_tasks_list(self) -> None:
-        self._send_json({"tasks": self.server_inst.load_tasks()})
+        with self.server_inst.task_queue_lock:
+            tasks = self.server_inst.load_tasks()
+        presented, queue = _present_task_list(tasks)
+        self._send_json({"tasks": presented, "queue": queue})
 
     def _handle_tasks_cancel(self) -> None:
         data = self._read_json_body()
         task_id = str(data.get("id") or "")
         server = self.server_inst
+        response: dict[str, Any]
         with server.task_queue_lock:
             record = server.get_task(task_id)
             if record is None:
-                self._send_json({"status": "failed", "error": f"Unknown task id: {task_id}"})
-                return
-            status = record.get("status")
-            if status == "queued":
-                updated = server.update_task(task_id, status="cancelled", finished_at=time.time())
-                self._send_json({"status": "cancelled", "task": updated})
-                return
-            if status == "running":
-                event = server._task_events.get(task_id)
-                if event is not None:
-                    event.set()
-                self._send_json({"status": "cancelling", "task": record})
-                return
-            self._send_json({"status": "failed", "error": f"Task {task_id} is already {status}"})
+                response = {"status": "failed", "error": f"Unknown task id: {task_id}"}
+            else:
+                status = record.get("status")
+                now = time.time()
+                if status == "queued":
+                    updated = server.update_task(
+                        task_id, status="cancelled", finished_at=now, cancel_mode="queued"
+                    )
+                    response = {
+                        "status": "cancelled",
+                        "cancel_mode": "queued",
+                        "slot_held": False,
+                        "slot_released": False,
+                        "task": _present_task(updated or record),
+                    }
+                elif status == "running":
+                    event = server._task_events.get(task_id)
+                    if event is None:
+                        response = {
+                            "status": "failed",
+                            "error": f"Task {task_id} has no active worker to cancel",
+                        }
+                    else:
+                        event.set()
+                        fields: dict[str, Any] = {"cancel_mode": "running"}
+                        if record.get("cancel_requested_at") is None:
+                            fields["cancel_requested_at"] = now
+                        updated = server.update_task(task_id, **fields)
+                        response = {
+                            "status": "cancelling",
+                            "cancel_mode": "running",
+                            "slot_held": True,
+                            "slot_released": False,
+                            "task": _present_task(updated or record),
+                        }
+                else:
+                    response = {"status": "failed", "error": f"Task {task_id} is already {status}"}
+        self._send_json(response)
+
+    def _handle_tasks_retry(self) -> None:
+        data = self._read_json_body()
+        server = self.server_inst
+        source_id = data.get("id")
+        if not isinstance(source_id, str) or not source_id.strip():
+            self._send_json({"status": "failed", "error": "id is required"})
+            return
+        source_id = source_id.strip()
+        response: dict[str, Any] | None = None
+        record: dict[str, Any] | None = None
+        with server.task_queue_lock:
+            previous = server.get_task(source_id)
+            if previous is None:
+                response = {"status": "failed", "error": f"Unknown task id: {source_id}"}
+            else:
+                status = previous.get("status")
+                if status in ("queued", "running"):
+                    response = {
+                        "status": "failed",
+                        "error": f"Task {source_id} is still {status}; retry after it finishes",
+                    }
+                else:
+                    goal = previous.get("goal")
+                    if not isinstance(goal, str) or not goal.strip():
+                        response = {"status": "failed", "error": "Previous task has no goal to retry"}
+                    else:
+                        raw_files = data.get("files") if data.get("files") is not None else data.get("scope")
+                        files = (previous.get("files") or []) if raw_files is None else raw_files
+                        checks = previous.get("checks") or []
+                        raw_profile = data.get("profile")
+                        previous_policy = previous.get("test_files_policy")
+                        default_policy = (
+                            list(previous_policy) if isinstance(previous_policy, list) else []
+                        )
+                        effective_policy = {
+                            "allow_test_edits": data.get(
+                                "allow_test_edits", previous.get("allow_test_edits", False)
+                            ),
+                            "test_files": data.get("test_files", default_policy),
+                        }
+                        allow_test_edits, task_test_files, policy_err = _parse_test_edit_policy(
+                            effective_policy
+                        )
+                        if not policy_err:
+                            policy_err = _validate_test_files(task_test_files)
+                        if not isinstance(files, list) or not all(isinstance(f, str) and f for f in files):
+                            response = {
+                                "status": "failed",
+                                "error": "files must be a list of non-empty strings",
+                            }
+                        elif not isinstance(checks, list) or not all(isinstance(c, str) and c for c in checks):
+                            response = {
+                                "status": "failed",
+                                "error": "Previous task checks are invalid; cannot reuse saved checks",
+                            }
+                        elif raw_profile is not None and not isinstance(raw_profile, str):
+                            response = {"status": "failed", "error": "profile must be a string"}
+                        elif policy_err:
+                            response = {"status": "failed", "error": policy_err}
+                        else:
+                            profile_name = (raw_profile or "").strip() if isinstance(raw_profile, str) else ""
+                            if not profile_name:
+                                profile_name = str(previous.get("profile") or server.default_profile)
+                            previous_attempt = {
+                                "id": previous.get("id", source_id),
+                                "status": status,
+                                "error": previous.get("error") or "",
+                                "summary": previous.get("summary") or "",
+                                "checks": list(checks),
+                                "checks_results": (
+                                    previous.get("checks_results")
+                                    if isinstance(previous.get("checks_results"), list)
+                                    else []
+                                ),
+                                "outcome": previous.get("outcome"),
+                                "freshness": previous.get("freshness"),
+                                "profile": previous.get("profile"),
+                                "started_at": previous.get("started_at"),
+                                "finished_at": previous.get("finished_at"),
+                                "test_edits": previous.get("test_edits") is True,
+                                "test_files": (
+                                    list(previous.get("test_files"))
+                                    if isinstance(previous.get("test_files"), list)
+                                    else []
+                                ),
+                            }
+                            record = _new_task_record(
+                                goal=goal,
+                                files=files,
+                                checks=checks,
+                                profile_name=profile_name,
+                                extra={
+                                    "retry_of": source_id,
+                                    "previous_attempt": previous_attempt,
+                                    "allow_test_edits": allow_test_edits,
+                                    "test_files_policy": list(task_test_files),
+                                },
+                            )
+                            stored = server.save_task(record)
+                            response = {
+                                "status": "queued",
+                                "task": _present_task(stored),
+                                "retry_of": source_id,
+                            }
+        if response is None:
+            response = {"status": "failed", "error": "Retry was not queued"}
+        self._send_json(response)
 
     def _handle_apply(self) -> None:
         data = self._read_json_body()
         session_id = data.get("session_id")
+        task_id = data.get("task_id")
         patch_str = data.get("patch", "")
         checks = data.get("checks", [])
         files = data.get("files", [])
@@ -1985,6 +2424,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
 
         if session_id is not None and not isinstance(session_id, str):
             self._send_json({"status": "rejected", "error": "session_id must be a string"})
+            return
+        if task_id is not None and not isinstance(task_id, str):
+            self._send_json({"status": "rejected", "error": "task_id must be a string"})
             return
         if not isinstance(patch_str, str) or not patch_str.strip():
             self._send_json({"status": "failed", "error": "No patch content provided to apply"})
@@ -1994,6 +2436,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks):
             self._send_json({"status": "rejected", "error": "checks must be a list of strings"})
+            return
+        allow_test_edits, apply_test_files, policy_error = _parse_test_edit_policy(data)
+        if policy_error:
+            self._send_json({"status": "rejected", "error": policy_error})
             return
 
         # Strict Scope Boundary (server-enforced, mirrors validate_candidate):
@@ -2012,6 +2458,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 goal="apply reviewed patch",
                 files=tuple(files),
                 checks=tuple(checks),
+                allow_test_edits=allow_test_edits,
+                test_files=apply_test_files,
             )
         except ValueError as error:
             self._send_json({"status": "rejected", "error": f"Invalid apply request: {error}"})
@@ -2060,6 +2508,51 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(error, dict) and "kind" in error:
                     payload["rejection"] = error.get("message") or error.get("kind")
 
+            result_test_files = result.get("test_files")
+            payload["test_edits"] = result.get("test_edits") is True
+            payload["test_files"] = (
+                [str(name) for name in result_test_files if isinstance(name, str) and name]
+                if isinstance(result_test_files, list)
+                else []
+            )
+            if isinstance(result.get("redacted_secrets"), int) and result["redacted_secrets"] > 0:
+                payload["redacted_secrets"] = int(result["redacted_secrets"])
+            redacted_payload, redacted_count = redact_result(payload)
+            if isinstance(redacted_payload, dict):
+                payload = redacted_payload
+            if redacted_count:
+                payload["redacted_secrets"] = int(payload.get("redacted_secrets", 0) or 0) + redacted_count
+            checks_res = payload.get("checks", [])
+            risks = payload.get("risks") or []
+
+            if task_id:
+                with self.server_inst.task_queue_lock:
+                    target = self.server_inst.get_task(task_id)
+                    updated = None
+                    if target is None:
+                        payload["task_update_error"] = f"Unknown task id: {task_id}"
+                    elif target.get("status") in ("queued", "running"):
+                        payload["task_update_error"] = (
+                            f"Task {task_id} is still {target.get('status')}; outcome not recorded"
+                        )
+                    else:
+                        task_fields: dict[str, Any] = {
+                            "outcome": outcome,
+                            "workspace_state": workspace_state,
+                            "last_apply_at": time.time(),
+                            "test_edits": payload["test_edits"],
+                            "test_files": payload["test_files"],
+                        }
+                        if payload.get("redacted_secrets"):
+                            prior = target.get("redacted_secrets", 0)
+                            base = int(prior) if isinstance(prior, int) and prior > 0 else 0
+                            task_fields["redacted_secrets"] = base + int(payload["redacted_secrets"])
+                        updated = self.server_inst.update_task(task_id, **task_fields)
+                if applied:
+                    self.server_inst.last_applied_task_id = task_id if updated is not None else None
+            elif applied:
+                self.server_inst.last_applied_task_id = None
+
             if session_id:
                 try:
                     with self.server_inst.sessions_lock:
@@ -2068,6 +2561,12 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                             if s.get("id") == session_id:
                                 # The session keeps the command strings; check results live in test_evidence.
                                 s["checks"] = list(checks)
+                                s["test_edits"] = payload["test_edits"]
+                                s["test_files"] = list(payload["test_files"])
+                                if payload.get("redacted_secrets"):
+                                    prior = s.get("redacted_secrets", 0)
+                                    base = int(prior) if isinstance(prior, int) and prior > 0 else 0
+                                    s["redacted_secrets"] = base + int(payload["redacted_secrets"])
                                 if applied:
                                     s["status"] = "Verified"
                                     s["evidence_verified"] = True
@@ -2092,7 +2591,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                         s["status"] = "Rejected"
                                         s["testResult"] = "REJECTED"
                                         s["rejection"] = payload.get("rejection") or payload.get("error")
-                                self.server_inst._atomic_write_json(self.server_inst.sessions_file, sessions)
+                                self.server_inst.write_sessions(sessions)
                                 break
                 except Exception as ex:
                     payload["session_update_error"] = str(ex)
@@ -2106,6 +2605,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             patch = self.server_inst.last_applied_patch
             session_id = self.server_inst.last_applied_session_id
             baseline = getattr(self.server_inst, "last_applied_baseline", None)
+            task_id = getattr(self.server_inst, "last_applied_task_id", None)
             if not targets or not patch:
                 self._send_json({
                     "status": "rolled_back",
@@ -2124,6 +2624,11 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 if not baseline_restored(workspace, baseline):
                     reverted, detail = False, "rollback did not restore the recorded baseline"
             if not reverted:
+                if task_id:
+                    with self.server_inst.task_queue_lock:
+                        self.server_inst.update_task(
+                            task_id, outcome="unknown", workspace_state="unknown", last_rollback_at=time.time()
+                        )
                 self._send_json({
                     "status": "failed",
                     "error": f"Rollback failed: {detail}",
@@ -2146,14 +2651,20 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                                 s["outcome"] = "rolled_back"
                                 s["testResult"] = "NOT RUN"
                                 s["test_evidence"] = []
-                                self.server_inst._atomic_write_json(self.server_inst.sessions_file, sessions)
+                                self.server_inst.write_sessions(sessions)
                                 break
                 except Exception:
                     pass
+            if task_id:
+                with self.server_inst.task_queue_lock:
+                    self.server_inst.update_task(
+                        task_id, outcome="rolled_back", workspace_state="original", last_rollback_at=time.time()
+                    )
             self.server_inst.last_applied_files = []
             self.server_inst.last_applied_patch = ""
             self.server_inst.last_applied_session_id = None
             self.server_inst.last_applied_baseline = None
+            self.server_inst.last_applied_task_id = None
             # The client updates only the session named here, and only when files were restored.
             self._send_json({
                 "status": "rolled_back",
@@ -2224,15 +2735,16 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"status": "rejected", "error": error.message}, error.status)
 
     def _send_offline_or_error(self, error: Exception, profile_name: Any) -> None:
-        """Prescriptive failure for chat completions — never mask a dead
+        """Prescriptive failure for chat completions - never mask a dead
         backend behind the canned 'Connected' greeting."""
         try:
-            profile = resolve_model_profile(profile_name)
+            profile = self._resolve_profile(profile_name)
         except Exception:
             profile = None
         if profile is not None and _classify_backend_error(error) == "offline":
             is_llama = profile.provider == "openai"
-            server_name = "llama-server on port 8080" if is_llama else "Ollama on port 11434"
+            endpoint = profile.endpoint
+            server_name = f"llama-server ({endpoint})" if is_llama else f"Ollama ({endpoint})"
             self._send_json({
                 "status": "failed",
                 "error": (

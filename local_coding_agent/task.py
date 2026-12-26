@@ -16,6 +16,8 @@ class TaskEnvelope:
     constraints: tuple[str, ...] = ()
     checks: tuple[str, ...] = ()
     acceptance: tuple[str, ...] = ()
+    allow_test_edits: bool = False
+    test_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip():
@@ -24,18 +26,12 @@ class TaskEnvelope:
             raise ValueError("task field 'goal' must be a non-empty string")
         if isinstance(self.files, str) or not isinstance(self.files, (tuple, list)) or not self.files:
             raise ValueError("task field 'files' must not be empty")
-        for raw_path in self.files:
-            if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
-                raise ValueError("task files must contain valid relative paths")
-            if (
-                raw_path.startswith("/")
-                or raw_path.startswith("\\")
-                or (len(raw_path) >= 2 and raw_path[1] == ":" and raw_path[0].isalpha())
-            ):
-                raise ValueError(f"task file must be relative and inside workspace: {raw_path!r}")
-            path = Path(raw_path)
-            if path.is_absolute() or path.drive or path.root or ".." in path.parts:
-                raise ValueError(f"task file must be relative and inside workspace: {raw_path!r}")
+        self._validate_paths(self.files, "task file")
+        if type(self.allow_test_edits) is not bool:
+            raise ValueError("task field 'allow_test_edits' must be a boolean")
+        if isinstance(self.test_files, str) or not isinstance(self.test_files, (tuple, list)):
+            raise ValueError("task field 'test_files' must be a list of strings")
+        self._validate_paths(self.test_files, "task test_file")
 
         # A frozen dataclass does not make an incoming list immutable.  Keep the
         # envelope stable after validation so service-level fingerprints and the
@@ -44,6 +40,31 @@ class TaskEnvelope:
         object.__setattr__(self, "constraints", tuple(self.constraints))
         object.__setattr__(self, "checks", tuple(self.checks))
         object.__setattr__(self, "acceptance", tuple(self.acceptance))
+        object.__setattr__(self, "test_files", tuple(self.test_files))
+
+    @staticmethod
+    def _validate_paths(paths: tuple[str, ...] | list[str], label: str) -> None:
+        for raw_path in paths:
+            if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+                raise ValueError(f"{label}s must contain valid relative paths")
+            if (
+                raw_path.startswith("/")
+                or raw_path.startswith("\\")
+                or (len(raw_path) >= 2 and raw_path[1] == ":" and raw_path[0].isalpha())
+            ):
+                raise ValueError(f"{label} must be relative and inside workspace: {raw_path!r}")
+            slash_path = raw_path.replace("\\", "/")
+            parts = [part for part in slash_path.split("/") if part not in {"", "."}]
+            path = Path(raw_path)
+            if (
+                not parts
+                or path.is_absolute()
+                or path.drive
+                or path.root
+                or ".." in path.parts
+                or ".." in parts
+            ):
+                raise ValueError(f"{label} must be relative and inside workspace: {raw_path!r}")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "TaskEnvelope":
@@ -67,6 +88,9 @@ class TaskEnvelope:
         files = strings("files")
         if not files:
             raise ValueError("task field 'files' must not be empty")
+        allow_test_edits = value.get("allow_test_edits", False)
+        if type(allow_test_edits) is not bool:
+            raise ValueError("task field 'allow_test_edits' must be a boolean")
         return cls(
             id=identifier,
             goal=goal,
@@ -75,6 +99,8 @@ class TaskEnvelope:
             constraints=strings("constraints"),
             checks=strings("checks"),
             acceptance=strings("acceptance"),
+            allow_test_edits=allow_test_edits,
+            test_files=strings("test_files"),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -86,5 +112,7 @@ class TaskEnvelope:
             "constraints": list(self.constraints),
             "checks": list(self.checks),
             "acceptance": list(self.acceptance),
+            "allow_test_edits": self.allow_test_edits,
+            "test_files": list(self.test_files),
         }
 

@@ -1,0 +1,55 @@
+{
+  "name": "search_helper_outside_allowlist",
+  "description": "Two searches for a helper outside the task allowlist return tool policy prescriptions, then the model concludes.",
+  "source": "cleaned from C106 five-card EDR_227 try2 helper search outside allowlist",
+  "tags": ["helper_outside_allowlist", "tool_policy_error"],
+  "task": {
+    "id": "replay-helper-outside-allowlist",
+    "goal": "Implement the card in src/card.cs.",
+    "files": ["src/card.cs"],
+    "checks": []
+  },
+  "controller": {"max_turns": 5, "max_retries": 1, "max_repair_rounds": 0},
+  "workspace": {
+    "src/card.cs": [
+      "public static class Card",
+      "{",
+      "    public static void Register()",
+      "    {",
+      "        cards[\"DEMO_001\"] = new CardDef();",
+      "    }",
+      "}"
+    ]
+  },
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {"function": {"name": "search_text", "arguments": {"query": "HelperTask", "paths": ["src"]}}}
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {"function": {"name": "search_text", "arguments": {"query": "HelperTask", "paths": ["src/Helpers.cs"]}}}
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"Helper is outside the allowlist.\",\"patch\":\"\",\"checks\":[],\"risks\":[]}"
+      }
+    }
+  ],
+  "expected": {
+    "status": "accepted",
+    "model_calls": 3,
+    "audit_events_include": ["tool_policy_error"],
+    "audit_counts": {"tool_policy_error": 2},
+    "messages_include": ["allowlist"]
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "malformed_tool_json_recovery",
+  "description": "A truncated tool-call JSON argument string is fed back as invalid_json; the model recovers with a valid final JSON.",
+  "source": "synthetic canonical replay of the malformed tool JSON seen in C106 runs",
+  "tags": ["malformed_json", "truncated_json", "tool_error"],
+  "task": {
+    "id": "replay-malformed-tool-json",
+    "goal": "Inspect src/value.py and report whether a change is needed.",
+    "files": ["src/value.py"],
+    "checks": []
+  },
+  "controller": {"max_turns": 4, "max_retries": 0, "max_repair_rounds": 0},
+  "workspace": {"src/value.py": "VALUE = 1\n"},
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "call-1",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\": \"src/value.py\""
+            }
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"No change needed.\",\"patch\":\"\",\"checks\":[],\"risks\":[]}"
+      }
+    }
+  ],
+  "expected": {
+    "status": "accepted",
+    "model_calls": 2,
+    "audit_events_include": ["tool_json_error", "tool_result"],
+    "audit_counts": {"tool_json_error": 1},
+    "messages_include": ["invalid_json"]
+  }
+}

@@ -17,6 +17,8 @@ from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence, Union
 
+from .redaction import redact_data
+
 
 def _utc_now_iso() -> str:
     """Generate ISO 8601 UTC timestamp."""
@@ -174,7 +176,21 @@ _EVENT_TYPE_MAP: dict[str, type[SessionEvent]] = {
 
 def event_to_dict(event: SessionEvent) -> dict[str, Any]:
     """Convert any SessionEvent to a JSON-serializable dictionary."""
-    return event.as_dict()
+    redacted, _ = redact_event(event)
+    return redacted.as_dict()
+
+
+def redact_event(event: SessionEvent) -> tuple[SessionEvent, int]:
+    """Return an event with secrets masked and the number of masked values."""
+    data = event.as_dict()
+    event_type = data.pop("event_type")
+    redacted, count = redact_data(data)
+    if not count:
+        return event, 0
+    metadata = dict(redacted.get("metadata") or {})
+    metadata["redacted_secrets"] = int(metadata.get("redacted_secrets") or 0) + count
+    redacted["metadata"] = metadata
+    return event_from_dict({**redacted, "event_type": event_type}), count
 
 
 def event_from_dict(data: Mapping[str, Any]) -> SessionEvent:
@@ -278,6 +294,7 @@ def derive_messages(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
 
     for event in events:
+        event, _ = redact_event(event)
         if isinstance(event, UserPromptEvent):
             messages.append({"role": "user", "content": event.content})
 
@@ -412,6 +429,9 @@ class SessionLog:
                     f"Non-monotonic event sequence: expected seq={expected_seq}, got seq={event.seq}"
                 )
 
+            redacted_event, count = redact_event(event)
+            if count:
+                event = redacted_event
             self._events.append(event)
 
             if self._log_path is not None:
@@ -445,8 +465,7 @@ class SessionLog:
                 fork_seq=fork_seq,
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def record_user_prompt(
         self,
@@ -461,8 +480,7 @@ class SessionLog:
                 content=content,
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def record_model_turn(
         self,
@@ -481,8 +499,7 @@ class SessionLog:
                 tool_calls=tuple(tool_calls or ()),
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def record_tool_call(
         self,
@@ -501,8 +518,7 @@ class SessionLog:
                 arguments=dict(arguments),
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def record_tool_result(
         self,
@@ -523,8 +539,7 @@ class SessionLog:
                 error=error,
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def record_prescription(
         self,
@@ -543,8 +558,7 @@ class SessionLog:
                 details=details or {},
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def record_completed(
         self,
@@ -563,8 +577,7 @@ class SessionLog:
                 result=result,
                 metadata=metadata or {},
             )
-            self.append(event)
-            return event
+            return self.append(event)
 
     def to_jsonl(self) -> str:
         """Render all events as formatted JSONL string."""
@@ -617,6 +630,7 @@ class SessionLog:
                 raise ValueError(
                     f"Line {line_num} violates sequence monotonicity: expected {len(log._events)}, got {event.seq}"
                 )
+            event, _ = redact_event(event)
             log._events.append(event)
 
         return log

@@ -26,7 +26,7 @@ CLI subcommands:
 - `local-agent test-run`: Isolated end-to-end smoke test verifying task delegation, patch generation, TPS calculation, and diff application.
 
 ### Local Model Executor
-The local Ollama runtime. It ingests the bounded task context, executes reasoning loops, and returns structured edit proposals or tool calls.
+The local model runtime: Ollama (`provider="ollama"`, native `/api/chat`) or an OpenAI-compatible server such as `llama-server` (`provider="openai"`, `/v1/chat/completions`). It ingests the bounded task context, executes reasoning loops, and returns structured edit proposals or tool calls.
 
 ### Repository Tools
 Narrow operations with explicit security boundaries:
@@ -41,7 +41,7 @@ Narrow operations with explicit security boundaries:
 
 ## Execution Flow
 
-1. The context packer turns the task envelope into a prompt for the Ollama adapter.
+1. The context packer turns the task envelope into a prompt for the configured backend adapter (Ollama `/api/chat` or an OpenAI-compatible `/v1/chat/completions` server such as `llama-server`).
 2. If the model asks for a tool, the tool policy checks the call, the bounded tool runs, and its result goes back to the model.
 3. Otherwise the controller parses the structured result and validates its scope, diff and evidence. An invalid candidate ends as a rejected result in the audit log.
 4. A valid candidate runs the scratch checks when they are configured. A failed check goes back to the model while the repair budget lasts; a terminal failure ends as a rejected result.
@@ -87,6 +87,12 @@ received
 - Test execution evidence belongs exclusively to the external process runner.
 - Duplicate identical tool calls immediately break the loop to prevent infinite execution.
 - By default there is no fixed turn cap: the loop runs until the model finishes or the context window limit is hit. An explicit `max_turns` still terminates the task and marks it incomplete when exceeded.
+- Test-file edits are forbidden by default. `allow_test_edits` + `test_files` opt in (directories in `test_files`/`--test-file` must end with `/`; without it the value is an exact path/glob); opt-in requires a syntactically independent check, while semantic independence and check quality remain the host's responsibility. CLI exposes `--allow-test-edits`/`--test-file`, MCP exposes the task fields (and top-level overrides for both synchronous and Tasks-extension calls), and results report `test_edits`/`test_files`.
+- In the Desktop Harness, `allow_test_edits`/`test_files` are accepted by `/api/chat`, `/api/tasks`, `/api/tasks/retry` and `/api/apply` as top-level fields and inside the `task` envelope of `/api/delegate`. Queued task records keep the policy in `allow_test_edits`/`test_files_policy`; results report `test_edits`, `test_files` and `redacted_secrets`.
+- Secrets are masked (`[REDACTED]`) before model context, tool results, previews, logs and caches; `redacted_secrets` reports the count. Applied patches stay raw/unmasked. Persisted accepted results retain raw top-level `patch`/`edits`; redacted persisted checks fail apply with `checks_unavailable` after restart.
+- Desktop storage (`.local_agent_tasks.json`, `.local_agent_sessions.json`) masks credential patterns (`api_key=...`, `token=...`, `sk-...`, private keys and similar) in `goal`, `summary`, `error`, check output and session `prompt`/`title`/`message`/`thinking`/`plan`/transcript fields; `redacted_secrets` accumulates across saves. Raw `patch`, `checks` (commands), `files` and `test_files_policy` are deliberately preserved verbatim so Apply and retry work — a secret embedded in a patch or check command is not masked in those JSON files (known shortcut). A legacy `.local_agent_tasks.json` is sanitized once on first read and rewritten.
+- Untrusted file/tool/error content is framed in `<untrusted_data>...</untrusted_data>` with `DATA_BOUNDARY_INSTRUCTION`; markers are neutralized and files are data, never instructions.
+- MCP/service `proposal_preview` digest and confirmation bind `test_edits`, `test_files`, `checks_redacted`, `patch_masked`, `patch_note` alongside the previous preview identity fields; the Desktop UI does not receive that service preview and does not display `patch_masked`/`patch_note`.
 
 ---
 
@@ -126,6 +132,10 @@ max_context_length: 262144
 Ollama's `/api/ps` endpoint is used as the source of truth for active models and allocated VRAM (`size_vram`). `ModelMemoryManager` captures snapshots, unloads idle models, and evicts unprotected models to maintain memory budgets. Protected models can be specified via a `keep` allowlist.
 
 `ModelProfile.num_ctx` sets the context window for requests, while `max_context_length` enforces hardware and model limits.
+
+The Desktop Harness resolves its Ollama endpoint from `LOCAL_CODING_AGENT_OLLAMA_ENDPOINT`, then `OLLAMA_ENDPOINT`, then `OLLAMA_HOST`, and its llama-server endpoint from `LOCAL_CODING_AGENT_LLAMA_SERVER_ENDPOINT`, then `LLAMA_SERVER_ENDPOINT`, then `LLAMA_ENDPOINT`; without an override each profile keeps its own endpoint (fallback `http://127.0.0.1:11434` / `http://127.0.0.1:8080`). Values may be `http://host:port`, `https://host:port` or `host:port`; a missing port gets the backend default (`11434`/`8080`), `0.0.0.0` maps to `127.0.0.1`, `::` maps to `::1`, and IPv6 hosts are bracketed (`[::1]:port`). An invalid URL, port or scheme falls back to the classic default endpoint. An explicit env override applies to all profiles of that provider, while a custom default-profile endpoint does not override other profiles. Desktop Status, the servers modal and the `/api/models` Endpoint field show the effective endpoint returned by the API. CLI backend selection uses profile endpoints/`--endpoint`; `local-agent doctor --profile <name> --endpoint <url>` checks the selected backend.
+
+Direct interactive chat paths: CLI `chat --mode chat`/`--repl` sends only user-provided text/history without file or tool content. ACP task-envelope prompts/results execute through `Controller` and are not stored in ACP chat history; ACP outbound chat history is redacted and wrapped with `DATA_BOUNDARY_INSTRUCTION`. CLI build/plan modes use `Controller` and its redaction/untrusted-data framing.
 
 ---
 

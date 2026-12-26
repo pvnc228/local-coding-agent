@@ -21,4 +21,5 @@ class AcpSession:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     active_prompt: bool = False
+    turn_count: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)

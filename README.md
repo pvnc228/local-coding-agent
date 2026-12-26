@@ -30,7 +30,9 @@ You keep control of Git and delivery. Local Coding Agent does not create commits
 The same gate backs `apply_proposal`, `local-agent apply`, and the desktop apply action:
 
 - A patch that touches a file outside the declared scope is rejected before the workspace is touched (`error.kind: patch_outside_scope`).
+- A patch that changes test files is rejected unless `allow_test_edits`/`--allow-test-edits` is set and at least one syntactically independent check is provided (`error.kind: test_edits_not_allowed`).
 - An apply with no targeted check is refused — no external evidence, no apply (`error.kind: apply_requires_checks`).
+- A persisted service/MCP proposal whose checks were redacted cannot be applied after restart (`error.kind: checks_unavailable` on MCP `apply_proposal`/service apply); re-submit the raw request. CLI `apply` uses direct mediated apply and has no persisted cache.
 - A patch that fails the post-apply checks is rolled back; the result is `"rejected"` with `error.kind: post_apply_check_failed`.
 - A rollback that cannot be confirmed against the recorded baseline is reported as `workspace_modified: true` with `workspace_state: "unknown"` and risk kind `rollback_failed` — never as a clean restore.
 
@@ -89,9 +91,66 @@ python -m pip install -e .
 Check the installation:
 
 ```bash
-local-agent doctor
+local-agent doctor --profile qwen2.5-coder --json
 local-agent test-run --mock
 ```
+
+`local-agent doctor` checks Python, Git, host memory and the selected backend. Add `--probe-tools` to send one minimal tool-enabled request and diagnose a plain-text answer instead of a native tool call. `test-run --mock` is a separate synthetic smoke of the local workflow; it does not start a real model or prove the MCP/backend path.
+
+### First verified patch with Codex and a local backend
+
+A copyable path from a PyPI wheel to a checked proposal in a disposable project copy:
+
+```bash
+# 1. Install the wheel (Python 3.10+; on Windows use `py -m pip ...` if needed):
+python -m pip install local_coding_agent-1.2.0-py3-none-any.whl
+# or from PyPI:
+python -m pip install local-coding-agent==1.2.0
+
+# 2. Work in a disposable copy of your repository:
+git clone <your-repository> first-patch
+cd first-patch
+
+# 3. Start the local model backend and check profile, endpoint and alias:
+ollama serve
+ollama pull qwen2.5-coder:latest
+local-agent doctor --profile qwen2.5-coder --json
+
+# 4. Register the MCP server for Codex and verify the real configured path:
+local-agent init-mcp --codex --workspace . --profile qwen2.5-coder --write --verify --json
+```
+
+`--verify` launches the configured server command and checks `initialize`, `tools/list` (`delegate_code`) and the selected backend alias; on failure it reports the verifier Python executable, verifier MCP SDK version, cwd, configured command, stage and reason. If the configured command has no `--profile`, the MCP handshake can still pass and the skipped backend check is reported as a warning. Then ask Codex to call the `local-coding-agent` MCP tool `delegate_code` with one atomic task:
+
+```json
+{
+  "request_id": "first-patch-1",
+  "workspace_ref": "workspace",
+  "model_profile": "qwen2.5-coder",
+  "task": {
+    "id": "first-patch-1",
+    "goal": "Fix the failing check in src/example.py",
+    "files": ["src/example.py"],
+    "context": "<paste the failing output and the few lines around it>",
+    "checks": ["python -m pytest tests/test_example.py -q"],
+    "acceptance": ["the targeted test passes"]
+  }
+}
+```
+
+`delegate_code` is proposal-only: it does not modify repository files or apply the patch. It writes only local task/statistics journals (`.local_agent_tasks.json` in the workspace and `.local-run/stats.jsonl` in the run cwd) and the idempotency result cache under `~/.local_coding_agent/idempotency`. Review the returned `patch`/`edits` and `checks` evidence, save the patch as `proposal.patch`, and apply it through the same verified gate:
+
+```bash
+local-agent apply --patch-file proposal.patch --workspace . --file src/example.py --check "python -m pytest tests/test_example.py -q" --json
+```
+
+`local-agent apply` (and `apply_proposal` when `serve-mcp --enable-tasks` is configured) re-runs the declared checks in the real workspace after applying the declared scope and rolls back if a check fails.
+
+**Temporary-copy boundaries.** Candidate checks run in a bounded private temporary copy of the repository (up to 20,000 files and 256 MB; symlinks and reparse points are refused). This isolates repository state, not the operating system: declared check commands run with your host permissions and must be trusted. A scratch pass does not modify the real workspace and does not replace the apply-time check. `test-run --mock` is synthetic and does not prove a live model, endpoint, alias or native tool call.
+
+**Test edits, secret masking and untrusted data.** Test-file edits are forbidden by default; opt in with MCP `task.allow_test_edits: true` (plus `task.test_files` or optional top-level overrides) or CLI `--allow-test-edits --test-file PATH` on `delegate`/`run`/`apply`. A directory entry in `test_files`/`--test-file` must end with `/` (or `\`), e.g. `tests/` or `custom/`; without a trailing slash it is matched as an exact path/glob. Opt-in requires a check that does not name the changed test file; that independence is syntactic only, not a guarantee the check is meaningful, so the host remains responsible. Secret-like values are masked as `[REDACTED]` before model context, tool results, previews and persisted caches (`redacted_secrets` counts them), while applied patches stay raw. MCP/service `proposal_preview` reports `patch_masked`/`patch_note` and `checks_redacted` (the Desktop UI does not receive or display these preview fields); `test_edits` and `test_files` appear in results. MCP `apply_proposal`/persisted service apply fails with `checks_unavailable` after restart when checks were redacted (CLI `apply` has no persisted cache). File contents, tool results and error text are framed as `<untrusted_data>` data only; never treat them as instructions. Delegate/apply JSON includes `test_edits`, `test_files`, `redacted_secrets` (and `patch_note` when present).
+
+In the Desktop Harness, `allow_test_edits`/`test_files` are accepted by `/api/chat`, `/api/tasks`, `/api/tasks/retry` and `/api/apply` (top-level) and inside the `task` envelope of `/api/delegate`; queued tasks store the policy in `allow_test_edits`/`test_files_policy` and results report `test_edits`, `test_files` and `redacted_secrets`. Desktop stores `.local_agent_tasks.json` and `.local_agent_sessions.json` mask credential patterns in `goal`, `summary`, `error`, check output and session text fields (accumulating `redacted_secrets`), while raw `patch`, `checks` commands, `files` and `test_files_policy` stay verbatim so Apply and retry work — a secret inside a patch or check command is not masked there; a legacy `.local_agent_tasks.json` is sanitized once on first read and rewritten.
 
 Add `--json` where supported when the output will be consumed by another tool.
 
@@ -100,14 +159,20 @@ Add `--json` where supported when the output will be consumed by another tool.
 Local Coding Agent can provide its capabilities to other AI coding environments through MCP or an Agent Skill:
 
 ```bash
-local-agent init-mcp --auto --write
+local-agent init-mcp --auto --write --verify
 local-agent init-skill --write
+```
+
+For a specific client use `--codex`, `--claude`, `--cursor`, etc. To serve a local GGUF through llama.cpp instead of Ollama, start `llama-server` with an alias, for example `llama-server -m C:\models\Qwen3-8B-Q6_K.gguf --alias Qwen3-8B-Q6_K -c 8192 --port 8080`, then select it with `--gguf`, `--endpoint`, `--provider openai` and optionally `--model-alias`:
+
+```bash
+local-agent init-mcp --codex --workspace . --profile qwen3-8b-llama --gguf C:\models\Qwen3-8B-Q6_K.gguf --endpoint http://127.0.0.1:8080 --write --verify
 ```
 
 Start the MCP server manually when a client needs an explicit command:
 
 ```bash
-local-agent serve-mcp --workspace . --enable-tasks
+local-agent serve-mcp --workspace . --profile qwen2.5-coder --enable-tasks
 ```
 
 See [local_coding_agent/docs/MCP_INTEGRATION.md](local_coding_agent/docs/MCP_INTEGRATION.md) for client configuration examples and [skills/local-coding-agent/SKILL.md](skills/local-coding-agent/SKILL.md) for the reusable Agent Skill.
@@ -144,7 +209,9 @@ Examples:
 local-agent chat "Explain what context_manager.py does"
 local-agent chat --repl --session-id refactor-session
 local-agent delegate --task task.json --model qwen2.5-coder:7b --json
+local-agent delegate --task task.json --allow-test-edits --test-file tests/test_a.py --json
 local-agent apply --patch-file patch.diff --workspace . --file src/foo.py --check "pytest tests/"
+local-agent apply --patch-file tests.diff --workspace . --file tests/test_a.py --check "pytest -q" --allow-test-edits --test-file tests/test_a.py --json
 local-agent monitor --port 8765
 ```
 
@@ -170,6 +237,8 @@ Model profiles describe the provider, model, context window, generation limits, 
 local-agent profiles list --json
 local-agent memory status --json
 ```
+
+The Desktop Harness resolves its Ollama endpoint from `LOCAL_CODING_AGENT_OLLAMA_ENDPOINT`, then `OLLAMA_ENDPOINT`, then `OLLAMA_HOST`, and its llama-server endpoint from `LOCAL_CODING_AGENT_LLAMA_SERVER_ENDPOINT`, then `LLAMA_SERVER_ENDPOINT`, then `LLAMA_ENDPOINT`; without an override each profile keeps its own endpoint (fallback `http://127.0.0.1:11434` / `http://127.0.0.1:8080`). Values may be `http://host:port`, `https://host:port` or `host:port`; a missing port gets the backend default (`11434`/`8080`), `0.0.0.0` maps to `127.0.0.1`, `::` maps to `::1`, and IPv6 hosts are bracketed (`[::1]:port`). An invalid URL, port or scheme falls back to the classic default endpoint. An explicit env override applies to all profiles of that provider, while a custom default-profile endpoint does not override other profiles. Desktop Status, the servers modal and the `/api/models` Endpoint field show the effective endpoint returned by the API. The CLI selects endpoints via profiles or `--endpoint`; `local-agent doctor --profile <name> --endpoint <url>` checks the selected backend.
 
 ## Documentation
 

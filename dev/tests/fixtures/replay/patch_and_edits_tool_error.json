@@ -1,0 +1,47 @@
+{
+  "name": "patch_and_edits_tool_error",
+  "description": "propose_patch with both patch and edits is rejected with a structured ERR_DUAL_FORMAT prescription; the model can continue.",
+  "source": "canonical S33 dual-field tool error",
+  "tags": ["dual_patch_edits", "tool_policy_error"],
+  "task": {
+    "id": "replay-dual-patch-edits",
+    "goal": "Change VALUE in src/value.py.",
+    "files": ["src/value.py"],
+    "checks": []
+  },
+  "controller": {"max_turns": 4, "max_retries": 1, "max_repair_rounds": 0},
+  "workspace": {"src/value.py": "VALUE = 1\n"},
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "propose_patch",
+              "arguments": {
+                "patch": "diff --git a/src/value.py b/src/value.py\n",
+                "edits": [
+                  {"file": "src/value.py", "search": "VALUE = 1\n", "replace": "VALUE = 2\n"}
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"No change needed.\",\"patch\":\"\",\"checks\":[],\"risks\":[]}"
+      }
+    }
+  ],
+  "expected": {
+    "status": "accepted",
+    "model_calls": 2,
+    "audit_events_include": ["tool_policy_error"],
+    "audit_counts": {"tool_policy_error": 1},
+    "messages_include": ["ERR_DUAL_FORMAT", "not both"]
+  }
+}

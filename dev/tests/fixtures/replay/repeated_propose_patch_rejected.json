@@ -1,0 +1,75 @@
+{
+  "name": "repeated_propose_patch_rejected",
+  "description": "Three identical rejected propose_patch calls: the error is returned once, a repeat hint is returned once, the third aborts.",
+  "source": "cleaned from C106 five-card EDR_484 try1 duplicate propose_patch failure",
+  "tags": ["repeated_propose_patch", "duplicate_tool_call"],
+  "task": {
+    "id": "replay-repeated-patch-rejected",
+    "goal": "Change VALUE in src/value.py.",
+    "files": ["src/value.py"],
+    "checks": []
+  },
+  "controller": {"max_turns": 5, "max_retries": 1, "max_repair_rounds": 0},
+  "workspace": {"src/value.py": "VALUE = 1\n"},
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "propose_patch",
+              "arguments": {
+                "edits": [
+                  {"file": "src/value.py", "search": "MISSING = 1\n", "replace": "MISSING = 2\n"}
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "propose_patch",
+              "arguments": {
+                "edits": [
+                  {"file": "src/value.py", "search": "MISSING = 1\n", "replace": "MISSING = 2\n"}
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "name": "propose_patch",
+              "arguments": {
+                "edits": [
+                  {"file": "src/value.py", "search": "MISSING = 1\n", "replace": "MISSING = 2\n"}
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "status": "failed",
+    "error_kind": "duplicate_tool_call",
+    "model_calls": 3,
+    "audit_events_include": ["tool_call_repeat_instruction"],
+    "audit_counts": {"tool_call": 1, "tool_call_repeat_instruction": 1},
+    "messages_include": ["edit search block not found"]
+  }
+}

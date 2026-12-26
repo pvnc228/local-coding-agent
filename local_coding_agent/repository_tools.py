@@ -8,6 +8,7 @@ from ctypes import wintypes
 import math
 import os
 import re
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from threading import Event, Thread
 from typing import Any
 
 from .task import TaskEnvelope
+from .test_policy import test_edit_issues
 from .validators import check_patch_applies, parse_unified_diff, resolve_edits
 
 
@@ -22,6 +24,10 @@ def _fold_path(path: str) -> str:
     # ponytail: treat only Windows as case-insensitive; macOS default is
     # case-insensitive but this keeps the common Linux case strict.
     return path.casefold() if os.name == "nt" else path
+
+
+def _linked_stat(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 # Name-based secret scrubbing for the isolated test environment.  Name
@@ -557,10 +563,11 @@ class BoundedRepositoryTools:
                 max_files=self.max_patch_files,
                 max_patch_bytes=self.max_patch_bytes,
             )
-            if edit_issues:
+            policy_issues = test_edit_issues(self.task, changed)
+            if edit_issues or policy_issues:
                 return {
                     "ok": False,
-                    "error": f"propose_patch rejected: {'; '.join(edit_issues)}",
+                    "error": f"propose_patch rejected: {'; '.join([*edit_issues, *policy_issues])}",
                     "status": "error",
                 }
             applies, detail = check_patch_applies(self.workspace_root, resolved)
@@ -612,6 +619,13 @@ class BoundedRepositoryTools:
             }
         if len(paths) > self.max_patch_files:
             raise ToolPolicyError(f"patch exceeds max_patch_files={self.max_patch_files}")
+        policy_issues = test_edit_issues(self.task, paths)
+        if policy_issues:
+            return {
+                "ok": False,
+                "error": f"propose_patch rejected: {'; '.join(policy_issues)}",
+                "status": "error",
+            }
         applies, detail = check_patch_applies(self.workspace_root, patch)
         if not applies:
             return {
@@ -636,13 +650,32 @@ class BoundedRepositoryTools:
         if not directory.is_dir():
             raise ToolPolicyError(f"directory does not exist: {relative_root}")
         ignored_parts = {".git", "__pycache__", ".venv", "venv", "node_modules"}
-        files = sorted(
-            path.relative_to(self.workspace_root).as_posix()
-            for path in directory.rglob("*")
-            if path.is_file()
-            and _fold_path(path.relative_to(self.workspace_root).as_posix()) in self._allowlist
-            and not ignored_parts.intersection(path.relative_to(self.workspace_root).parts)
-        )
+        files: list[str] = []
+        stack = [directory]
+        while stack:
+            current = stack.pop()
+            try:
+                entries = list(os.scandir(current))
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name in ignored_parts:
+                    continue
+                path = Path(entry.path)
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                # Never follow symlinks/junctions/reparse points while listing.
+                if _linked_stat(info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    stack.append(path)
+                elif stat.S_ISREG(info.st_mode):
+                    relative = path.relative_to(self.workspace_root).as_posix()
+                    if _fold_path(relative) in self._allowlist:
+                        files.append(relative)
+        files.sort()
         truncated = len(files) > self.max_files
         result = {"files": files[: self.max_files], "truncated": truncated}
         if self._result_size(result) <= self.max_tool_result_bytes:

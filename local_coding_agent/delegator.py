@@ -10,7 +10,7 @@ the CLI, and never talks to the model directly.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import difflib
 import json
 import os
@@ -24,6 +24,8 @@ from typing import Any, Callable, Mapping, Sequence
 from .atomizer import TaskBudget, decompose
 from .controller._scratch import scratch_workspace, verify_in_scratch
 from .prescriptions import prescribe_all, redact_check_output, test_failure_prescription
+from .prompt_boundary import DATA_BOUNDARY_INSTRUCTION, wrap_untrusted
+from .redaction import redact_data
 from .semantic_linter import lint_patch_in_memory
 from .service import DelegationRequest
 from .task import TaskEnvelope
@@ -54,15 +56,7 @@ def _split_by_files(task: TaskEnvelope, budget: TaskBudget) -> tuple[TaskEnvelop
 def _split_per_file(task: TaskEnvelope, budget: TaskBudget) -> tuple[TaskEnvelope, ...]:
     del budget
     return tuple(
-        TaskEnvelope(
-            id=f"{task.id}#{index + 1}",
-            goal=task.goal,
-            files=(file,),
-            context=task.context,
-            constraints=task.constraints,
-            checks=task.checks,
-            acceptance=task.acceptance,
-        )
+        replace(task, id=f"{task.id}#{index + 1}", files=(file,))
         for index, file in enumerate(task.files)
     )
 
@@ -176,14 +170,11 @@ def _failed_test_tasks(
         if narrowed is None:
             return (), f"check command cannot be narrowed to {node_id}"
         children.append(
-            TaskEnvelope(
+            replace(
+                task,
                 id=f"{task.id}#repair-{index + 1}",
                 goal=f"{task.goal}\nСделай так, чтобы прошёл {node_id}",
-                files=task.files,
-                context=task.context,
-                constraints=task.constraints,
                 checks=(narrowed,),
-                acceptance=task.acceptance,
             )
         )
     return tuple(children), None
@@ -192,14 +183,13 @@ def _failed_test_tasks(
 def _task_step(task: TaskEnvelope, index: int, step: Mapping[str, Any]) -> TaskEnvelope:
     check = step.get("check")
     checks = () if check is None else (check,)
-    return TaskEnvelope(
+    return replace(
+        task,
         id=f"{task.id}#step-{index + 1}",
         goal=step["goal"],
         files=tuple(step["files"]),
         context=f"Parent goal: {task.goal}\nPlanned step: {step['goal']}",
-        constraints=task.constraints,
         checks=checks,
-        acceptance=task.acceptance,
     )
 
 
@@ -515,8 +505,13 @@ def _planner_call(
 ) -> tuple[dict[str, Any] | None, str | None, int]:
     if _cancelled(cancel_event):
         return None, "planner cancelled", 0
+    task_payload = task.as_dict()
+    if isinstance(task_payload.get("context"), str) and task_payload["context"]:
+        task_payload["context"] = wrap_untrusted(task_payload["context"])
+    task_payload, _ = redact_data(task_payload)
     prompt = {
-        "task": task.as_dict(),
+        "task": task_payload,
+        "data_boundary": DATA_BOUNDARY_INSTRUCTION,
         "schema": {"steps": [{"goal": "string", "files": ["task-file"], "check": "string or null"}]},
         "limits": {"max_steps": 5, "files": "must be a subset of task.files", "check": "must be null or one of task.checks"},
     }

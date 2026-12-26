@@ -10,14 +10,13 @@ from pathlib import Path
 
 from ..benchmark import run_benchmark, write_artifact
 from ..doctor import diagnose_environment
-from ..mcp_config import integrate_mcp_config
+from ..mcp_config import integrate_mcp_config, resolve_mcp_backend, verify_mcp_config
 from ..memory import ModelMemoryManager
 from ..mode_router import build_mode_router, classify_fast, classify_mode
 from ..ollama_adapter import (
-    BACKEND_OFFLINE_HINT,
     OllamaError,
+    backend_error_payload,
     build_client,
-    classify_backend_error,
 )
 from ..profiles import get_profile
 from ..skill_config import integrate_skill_config
@@ -100,18 +99,6 @@ def _profile_for_args(args: argparse.Namespace):
     return get_profile(args.profile, **overrides)
 
 
-def _backend_error_payload(error: Exception) -> dict[str, object]:
-    # Normalize to the same vocabulary the controller model boundary uses.
-    kind = {
-        "offline": "backend_offline",
-        "server_error": "backend_error",
-    }.get(classify_backend_error(error) or "", "backend_error")
-    payload: dict[str, object] = {"status": "failed", "error": {"kind": kind, "message": str(error)}}
-    if kind == "backend_offline":
-        payload["error"]["hint"] = BACKEND_OFFLINE_HINT
-    return payload
-
-
 def _sanitize_session_id(session_id: str) -> str:
     safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in session_id)[:80]
     return safe or "session"
@@ -150,7 +137,7 @@ def _run_chat_repl(args: argparse.Namespace) -> int:
         profile = _profile_for_args(args)
         client = build_client(profile)
     except OllamaError as error:
-        print(json.dumps(_backend_error_payload(error), ensure_ascii=False, indent=2))
+        print(json.dumps(backend_error_payload(error), ensure_ascii=False, indent=2))
         return 2
 
     from ..chat_compaction import fit_history
@@ -180,7 +167,7 @@ def _run_chat_repl(args: argparse.Namespace) -> int:
             interrupted = True
             break
         except OllamaError as error:
-            print(json.dumps(_backend_error_payload(error), ensure_ascii=False, indent=2))
+            print(json.dumps(backend_error_payload(error), ensure_ascii=False, indent=2))
             return 2
         reply = (resp.get("message") or {}).get("content") or ""
         if cinfo["compacted"]:
@@ -313,7 +300,7 @@ def _handle_chat(args: argparse.Namespace) -> int:
                 "checks": run.get("checks") or [],
             }
     except OllamaError as error:
-        payload = _backend_error_payload(error)
+        payload = backend_error_payload(error)
         if getattr(args, "json", False):
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -464,14 +451,28 @@ def _handle_doctor(args: argparse.Namespace) -> int:
         from ..doctor import remediate_environment
 
         write = not getattr(args, "dry_run", False)
-        fix_rep = remediate_environment(endpoint=args.endpoint, write=write)
+        fix_rep = remediate_environment(
+            endpoint=getattr(args, "endpoint", None) or "http://127.0.0.1:11434",
+            write=write,
+        )
         if args.json:
             print(json.dumps(fix_rep.to_dict(), indent=2, ensure_ascii=False))
         else:
             print(fix_rep.render_text())
         return 0 if fix_rep.success else 1
 
-    report = diagnose_environment(endpoint=args.endpoint)
+    try:
+        report = diagnose_environment(
+            endpoint=getattr(args, "endpoint", None),
+            profile=getattr(args, "profile", None),
+            probe_tools=getattr(args, "probe_tools", False),
+        )
+    except ValueError as error:
+        if args.json:
+            print(json.dumps({"status": "failed", "error": {"kind": "input", "message": str(error)}}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[ERROR] {error}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
@@ -481,7 +482,91 @@ def _handle_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_mcp_verify_item(item: dict) -> list[str]:
+    status = "OK" if item.get("ok") else "FAILED"
+    lines = [f"[{status}] MCP verification: {item.get('client')} ({item.get('path', 'n/a')})"]
+    lines.append(f"  Verifier Python: {item.get('verifier_python')} ({item.get('verifier_python_version')})")
+    lines.append(f"  Verifier SDK: mcp {item.get('verifier_sdk')}")
+    lines.append(f"  cwd: {item.get('cwd')}")
+    if item.get("command"):
+        rendered_args = " ".join(str(arg) for arg in (item.get("args") or []))
+        lines.append(f"  command: {item.get('command')} {rendered_args}".rstrip())
+    for stage in item.get("stages") or []:
+        tag = {"ok": "OK", "failed": "FAIL", "warning": "WARN", "skipped": "SKIP"}.get(
+            stage.get("status"), str(stage.get("status")).upper()
+        )
+        lines.append(f"  [{tag}] {stage.get('stage')}: {stage.get('detail', '')}")
+    if item.get("tools") is not None:
+        lines.append(f"  tools: {', '.join(item.get('tools') or []) or '(none)'}")
+    backend = item.get("backend")
+    if isinstance(backend, dict):
+        if backend.get("status") == "ok":
+            lines.append(
+                f"  backend: {backend.get('provider')} {backend.get('endpoint')} "
+                f"alias={backend.get('model')} ({backend.get('served_count')} models)"
+            )
+        elif backend.get("status") == "skipped":
+            lines.append(f"  backend: skipped ({backend.get('reason')})")
+    for warning in item.get("warnings") or []:
+        lines.append(f"  warning: {warning}")
+    if not item.get("ok"):
+        lines.append(f"  failure stage: {item.get('stage')}")
+        lines.append(f"  error kind: {item.get('error_kind')}")
+        lines.append(f"  reason: {item.get('error')}")
+        if item.get("hint"):
+            lines.append(f"  hint: {item.get('hint')}")
+    return lines
+
+
+def _render_mcp_verify_report(report: dict) -> str:
+    if "results" in report:
+        lines: list[str] = []
+        results = report.get("results") or []
+        if not results:
+            lines.append("[FAILED] MCP verification: no MCP clients detected")
+            return "\n".join(lines)
+        for index, item in enumerate(results):
+            if index:
+                lines.append("")
+            lines.extend(_render_mcp_verify_item(item))
+        return "\n".join(lines)
+    return "\n".join(_render_mcp_verify_item(report))
+
+
 def _handle_init_mcp(args: argparse.Namespace) -> int:
+    try:
+        selection = resolve_mcp_backend(
+            profile=args.profile,
+            provider=getattr(args, "provider", None),
+            model_alias=getattr(args, "model_alias", None),
+            endpoint=getattr(args, "endpoint", None),
+            gguf=getattr(args, "gguf", None),
+        )
+    except ValueError as error:
+        if getattr(args, "json", False):
+            print(json.dumps({"status": "failed", "error": {"kind": "input", "message": str(error)}}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[ERROR] {error}", file=sys.stderr)
+        return 1
+
+    def _verify() -> int:
+        report = verify_mcp_config(
+            client=args.client,
+            workspace=args.workspace,
+            target_path=args.path,
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(_render_mcp_verify_report(report))
+        return 0 if report.get("ok") else 1
+
+    if getattr(args, "verify", False) and not args.write:
+        return _verify()
+
+    emit_provider = selection["provider"] if selection["provider_explicit"] else None
+    emit_alias = selection["model_alias"] if selection["alias_explicit"] else None
+    emit_endpoint = selection["endpoint"] if selection["endpoint_explicit"] else None
     dry_run = not args.write or args.dry_run
     res = integrate_mcp_config(
         client=args.client,
@@ -489,32 +574,46 @@ def _handle_init_mcp(args: argparse.Namespace) -> int:
         profile=args.profile,
         target_path=args.path,
         dry_run=dry_run,
+        endpoint=emit_endpoint,
+        provider=emit_provider,
+        model_alias=emit_alias,
     )
     failed = False
     if "results" in res:
-        print(f"--- Multi-Client MCP Configuration ({'Preview' if dry_run else 'Write'}) ---")
-        for sub_res in res["results"]:
-            if sub_res.get("status") == "failed":
-                print(f"[ERROR] {sub_res['client']}: {sub_res['error']}", file=sys.stderr)
-                failed = True
-                continue
-            status = "[DRY-RUN]" if dry_run else "[OK]"
-            print(f"{status} {sub_res['client'].upper()}: {sub_res['path']}")
-        if dry_run and not failed:
-            print("\nUse --write to automatically merge these configs into the files.")
+        if not getattr(args, "json", False):
+            print(f"--- Multi-Client MCP Configuration ({'Preview' if dry_run else 'Write'}) ---")
+            for sub_res in res["results"]:
+                if sub_res.get("status") == "failed":
+                    print(f"[ERROR] {sub_res['client']}: {sub_res['error']}", file=sys.stderr)
+                    failed = True
+                    continue
+                status = "[DRY-RUN]" if dry_run else "[OK]"
+                print(f"{status} {sub_res['client'].upper()}: {sub_res['path']}")
+            if dry_run and not failed:
+                print("\nUse --write to automatically merge these configs into the files.")
+        else:
+            failed = any(sub_res.get("status") == "failed" for sub_res in res["results"])
     else:
         if res.get("status") == "failed":
-            print(f"[ERROR] {res['error']}", file=sys.stderr)
-            return 1
-        if dry_run:
-            print(f"--- MCP Configuration Preview ({args.client}) ---")
-            print(f"Target Path: {res['path']}")
-            config = res["config"]
-            print(config if isinstance(config, str) else json.dumps(config, indent=2, ensure_ascii=False))
-            print("\nUse --write to automatically merge this config into the file.")
-        else:
-            print(f"[OK] Successfully integrated MCP server into: {res['path']}")
-    return 1 if failed else 0
+            failed = True
+            if not getattr(args, "json", False):
+                print(f"[ERROR] {res['error']}", file=sys.stderr)
+        elif not getattr(args, "json", False):
+            if dry_run:
+                print(f"--- MCP Configuration Preview ({args.client}) ---")
+                print(f"Target Path: {res['path']}")
+                config = res["config"]
+                print(config if isinstance(config, str) else json.dumps(config, indent=2, ensure_ascii=False))
+                print("\nUse --write to automatically merge this config into the file.")
+            else:
+                print(f"[OK] Successfully integrated MCP server into: {res['path']}")
+    if getattr(args, "json", False) and (failed or not getattr(args, "verify", False)):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    if failed:
+        return 1
+    if getattr(args, "verify", False):
+        return _verify()
+    return 0
 
 
 def _handle_smoke(args: argparse.Namespace) -> int:
@@ -528,14 +627,41 @@ def _handle_smoke(args: argparse.Namespace) -> int:
 
 
 def _handle_serve_mcp(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
     from ..mcp_server import build_server
     from ..service import DelegationService, default_idempotency_dir
+
+    provider = getattr(args, "provider", None)
+    model_alias = getattr(args, "model_alias", None)
+    try:
+        selection = resolve_mcp_backend(
+            args.profile,
+            provider=provider,
+            model_alias=model_alias,
+            endpoint=args.endpoint,
+        )
+    except ValueError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+    effective_endpoint = selection["endpoint"] if (args.endpoint or provider) else None
+    overrides: dict[str, object] = {}
+    if provider:
+        overrides["provider"] = selection["provider"]
+    if model_alias:
+        overrides["model"] = selection["model_alias"]
+
+    def model_factory(profile):
+        if not overrides:
+            return build_client(profile)
+        return build_client(replace(profile, **overrides))
 
     ws_path = str(Path(args.workspace).resolve())
     service = DelegationService(
         {args.workspace_ref: ws_path},
+        model_factory=model_factory,
         default_profile=args.profile,
-        endpoint=args.endpoint,
+        endpoint=effective_endpoint,
         idempotency_dir=default_idempotency_dir(),
     )
     server = build_server(service, enable_tasks=args.enable_tasks)

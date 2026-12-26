@@ -1,0 +1,55 @@
+{
+  "source": "C106 five-card run 2026-12-25 host hints (cleaned; no private paths)",
+  "hints": [
+    {
+      "id": "DMF_521.try2",
+      "text": "The 3/2 Sword token DMF_521t is already registered in the same file. Existing API example from another card (available imports):\nnew WeaponTask(\"DMF_521t\").Process(g, c, s, t, st);",
+      "expected": "api_example"
+    },
+    {
+      "id": "DMF_521.try3",
+      "text": "Use the same CardDef/Power shape as the other cards in this file, for example:\ncards[\"DMF_732\"] = new CardDef(new Power { PowerTask = new CustomTask((g, c, s, t, st) => { /* effect statements */ }) });\nPower has no Taunt or Battlecry fields, and Taunt is already provided by metadata. The 3/2 Sword token DMF_521t is already registered. API example:\nnew WeaponTask(\"DMF_521t\").Process(g, c, s, t, st);",
+      "expected": "api_example"
+    },
+    {
+      "id": "EDR_227.try2",
+      "text": "This card's effect is a deathrattle, so use Power's DeathrattleTask (PowerTask is for battlecries/plays). Existing helper in the same core: P5Campaign64Mechanics.ImbueTask() returns the imbue task. Shape example from other cards: new CardDef(new Power { DeathrattleTask = ... });",
+      "expected": "helper_snippet"
+    },
+    {
+      "id": "EDR_227.try3",
+      "text": "P5Campaign64Mechanics is defined in a separate core file outside the allowed file, so do not search for it in the allowlist. Use the helper directly. Replace the empty registration with exactly:\ncards[\"EDR_227\"] = new CardDef(new Power { DeathrattleTask = P5Campaign64Mechanics.ImbueTask() });\nDo not call any other tools; submit this one propose_patch edit now.",
+      "expected": "oracle"
+    },
+    {
+      "id": "EDR_484.try2",
+      "text": "\"After a minion dies\" is a death trigger, not a battlecry PowerTask. Power registrations with a trigger use:\nTrigger = new Trigger(TriggerType.DEATH) { TriggerSource = TriggerSource.ALL_MINIONS_EXCEPT_SELF, SingleTask = new CustomTask((g, c, s, t, st) => { /* ... */ }) }\nInside SingleTask, t is the dead minion and s is the flytrap. EDR_484e is already registered as an Attack enchantment with UseScriptTag = true; the existing helper call is:\nGeneric.AddEnchantmentBlock(g, Cards.FromId(\"EDR_484e\"), (IPlayable)s, s, amount);\nDo not repeat the same propose_patch call; submit one corrected edit.",
+      "expected": "api_example"
+    },
+    {
+      "id": "EDR_484.try3",
+      "text": "CardDef takes a Power object as its first argument; do not add Name, Description, Token or Enchantment fields. Use exactly this registration (replace only the empty EDR_484 line):\ncards[\"EDR_484\"] = new CardDef(new Power\n{\n    Trigger = new Trigger(TriggerType.DEATH)\n    {\n        TriggerSource = TriggerSource.ALL_MINIONS_EXCEPT_SELF,\n        SingleTask = new CustomTask((g, c, s, t, st) =>\n        {\n            if (t is Minion dead)\n                Generic.AddEnchantmentBlock(g, Cards.FromId(\"EDR_484e\"), (IPlayable)s, s, dead.AttackDamage);\n        })\n    }\n});\nThe file uses spaces for indentation. Do not repeat the same propose_patch call; submit this one edit now.",
+      "expected": "oracle"
+    },
+    {
+      "id": "EDR_780.try2",
+      "text": "A battlecry effect must be inside PowerTask = new CustomTask((g, c, s, t, st) => { ... }); Power has no Battlecry field, and Trigger inside the same Power is the card's own trigger, not the secret illusion trigger.\nCopy APIs used by other cards in this file: Generic.Copy(c, s, (IPlayable)s, Zone.PLAY) returns IPlayable (cast to Minion); c.BoardZone.IsFull guards a full board; the copy's Zone must be c.BoardZone. The existing enchantment EDR_780e1 is already registered in this file: applying it to a minion makes that minion die when it takes damage. Generic.AddEnchantmentBlock(g, Cards.FromId(\"EDR_780e1\"), (IPlayable)s, minion) applies it; choose one of the two minions with g.OnRandomHappened(true) and g.Random.Next(2).",
+      "expected": "api_example"
+    },
+    {
+      "id": "EDR_780.try3",
+      "text": "Replace only the empty EDR_780 line with this exact registration (12-space indentation inside AddAll; do not change anything else, do not add Name/CardType/Cost fields):\n            cards[\"EDR_780\"] = new CardDef(new Power\n            {\n                PowerTask = new CustomTask((g, c, s, t, st) =>\n                {\n                    if (c.BoardZone.IsFull) return;\n                    var copy = Generic.Copy(c, s, (IPlayable)s, Zone.PLAY) as Minion;\n                    if (copy == null || copy.Zone != c.BoardZone) return;\n                    g.OnRandomHappened(true);\n                    IPlayable illusion = g.Random.Next(2) == 0 ? (IPlayable)s : copy;\n                    Generic.AddEnchantmentBlock(g, Cards.FromId(\"EDR_780e1\"), (IPlayable)s, illusion);\n                })\n            });\nDo not repeat the same propose_patch call; submit this one edit now.",
+      "expected": "oracle"
+    },
+    {
+      "id": "END_019.try2",
+      "text": "The battlecry is PowerTask = new CustomTask((g, c, s, t, st) => { ... }) inside new CardDef(new Power { ... }). END_019e is already registered as a +3/+3 enchantment for friendly minions; apply it with Generic.AddEnchantmentBlock(g, Cards.FromId(\"END_019e\"), (IPlayable)s, s). The controller's hero records the turn it last took damage in c.Hero.LastDamagedOnTurn (compare with g.Turn).\nDo not repeat the same tool call; submit one propose_patch edit now.",
+      "expected": "api_example"
+    },
+    {
+      "id": "END_019.try3",
+      "text": "Replace only the empty END_019 line with this exact registration. The card file uses spaces (12 spaces before cards[...]); copy all 7 lines including every closing brace and parenthesis:\n            cards[\"END_019\"] = new CardDef(new Power\n            {\n                PowerTask = new CustomTask((g, c, s, t, st) =>\n                {\n                    if (c.Hero.LastDamagedOnTurn == g.Turn)\n                        Generic.AddEnchantmentBlock(g, Cards.FromId(\"END_019e\"), (IPlayable)s, s);\n                })\n            });\nSubmit this one propose_patch edit now; do not call other tools and do not omit closing lines.",
+      "expected": "oracle"
+    }
+  ]
+}

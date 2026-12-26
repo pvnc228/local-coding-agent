@@ -256,12 +256,15 @@ def test_chat_api_rejects_context_below_minimum_before_model_call(monkeypatch, t
 
 def test_chat_history_persists_the_transcript_needed_for_restore(monkeypatch, tmp_path):
     import local_coding_agent.desktop.server._handlers as handlers
+    import local_coding_agent.mode_router as mode_router
 
     class _Client:
         def chat(self, messages):
             return {"message": {"content": "VALUE is a module constant."}}
 
     monkeypatch.setattr(handlers, "build_client", lambda profile: _Client())
+    monkeypatch.setattr(handlers, "select_available_profile", lambda preferred: preferred)
+    monkeypatch.setattr(mode_router, "classify_fast", lambda prompt, current_mode=None: "chat")
     (tmp_path / "example.py").write_text("VALUE = 1\n", encoding="utf-8")
 
     with DesktopServer(workspace=tmp_path) as server:
@@ -360,6 +363,45 @@ def test_plan_inference_never_allowlists_harness_metadata(monkeypatch, tmp_path)
 
     assert body["status"] == "completed"
     assert body["plan"]["files_to_modify"] == ["hello.py"]
+
+
+def test_plan_request_without_profile_does_not_probe_default_backends(monkeypatch, tmp_path):
+    """S04: even an omitted profile in an ordinary test must stay off Ollama/llama endpoints."""
+    import local_coding_agent.controller as controller_module
+    import local_coding_agent.desktop.server._handlers as handlers
+
+    class _Controller:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, task, **kwargs):
+            return {"status": "candidate", "summary": "inspect", "risks": []}
+
+    monkeypatch.setattr(handlers, "build_client", lambda profile: object())
+    monkeypatch.setattr(controller_module, "Controller", _Controller)
+
+    original_open = urllib.request.urlopen
+    seen: list[str] = []
+
+    def guard(request, *args, **kwargs):
+        url = getattr(request, "full_url", str(request))
+        if ":11434" in url or ":8080" in url:
+            seen.append(url)
+            raise AssertionError(f"ordinary test attempted backend request: {url}")
+        return original_open(request, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", guard)
+    (tmp_path / "hello.py").write_text("VALUE = 1\n", encoding="utf-8")
+    with DesktopServer(workspace=tmp_path) as server:
+        with _post(
+            server,
+            "/api/chat",
+            {"prompt": "prepare a plan for the current change", "mode": "plan", "files": ["hello.py"]},
+            origin=server.url,
+        ) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    assert body["status"] == "completed"
+    assert seen == []
 
 
 def test_initial_desktop_state_never_claims_unearned_evidence():
@@ -573,7 +615,14 @@ def test_headless_exit_on_stdin_close_stops_the_sidecar(tmp_path):
 def test_stdin_watch_does_not_hang_child_processes_of_the_server(tmp_path):
     # /api/status starts child processes; on Windows they used to inherit the pipe the watch
     # thread was blocked reading and hung at startup, so every status poll hung with them.
-    proc = _spawn_sidecar(tmp_path, "--exit-on-stdin-close")
+    proc = _spawn_sidecar(
+        tmp_path,
+        "--exit-on-stdin-close",
+        env={
+            "LOCAL_CODING_AGENT_OLLAMA_ENDPOINT": "http://127.0.0.1:9",
+            "LOCAL_CODING_AGENT_LLAMA_SERVER_ENDPOINT": "http://127.0.0.1:9",
+        },
+    )
     try:
         ready = json.loads(proc.stdout.readline())
         base = ready["url"].rsplit("/app", 1)[0]

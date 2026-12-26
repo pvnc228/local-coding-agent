@@ -557,6 +557,7 @@ DESKTOP_CSS = """
     .pane-note { font-size: var(--fs-s); color: var(--text-3); }
     .queue-form { display: grid; gap: 8px; padding: 12px; border-bottom: 1px solid var(--rule); }
     .queue-form-row { display: flex; gap: 8px; }
+    .queue-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-s); color: var(--text-2); }
     .queue-list { flex: 1; overflow-y: auto; min-height: 0; }
     .task { display: grid; gap: 4px; padding: 10px 12px 11px; border-bottom: 1px solid var(--rule); cursor: pointer; transition: background 0.12s ease; user-select: text; }
     .task:hover { background: var(--hover); }
@@ -566,12 +567,15 @@ DESKTOP_CSS = """
     .task-id { margin-left: auto; font-family: var(--font-code); font-size: var(--fs-s); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .task-goal { color: var(--text); overflow-wrap: anywhere; }
     .task-summary { font-size: var(--fs-s); color: var(--text-2); overflow-wrap: anywhere; }
+    .task-meta { font-size: var(--fs-s); color: var(--text-3); overflow-wrap: anywhere; }
     .task-error { font-size: var(--fs-s); color: var(--red); overflow-wrap: anywhere; }
-    .task-actions { display: flex; gap: 6px; padding-top: 4px; }
+    .task-actions { display: flex; gap: 6px; padding-top: 4px; flex-wrap: wrap; }
     .task-actions:empty { display: none; }
     .task--running .tag { animation: breathe 1.6s ease-in-out infinite; }
     .task--cancelled .task-goal { text-decoration: line-through; color: var(--text-3); }
     .queue-empty { padding: 28px 16px; text-align: center; font-size: var(--fs-s); color: var(--text-3); }
+    .queue-retry { padding: 8px 10px; border: 1px solid var(--amber); border-radius: 6px; font-size: var(--fs-s); color: var(--text-2); overflow-wrap: anywhere; }
+    .queue-retry.hidden { display: none; }
 
     /* Help: document list on the left, text at reading width on the right */
     .help-nav { width: 264px; overflow-y: auto; }

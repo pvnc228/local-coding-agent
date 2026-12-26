@@ -6,6 +6,7 @@ import difflib
 import os
 import re
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -160,7 +161,7 @@ def resolve_edits(
     issues: list[str] = []
     changed: list[str] = []
     diff_parts: list[str] = []
-    root = Path(workspace_root)
+    root = Path(workspace_root).resolve()
     seen: set[str] = set()
     edits_by_file: dict[str, list[dict[str, Any]]] = {}
 
@@ -196,6 +197,10 @@ def resolve_edits(
         )
 
     for normalized, file_edits in edits_by_file.items():
+        link_issue = _unsafe_link_component(root, normalized)
+        if link_issue:
+            issues.append(f"edit file {link_issue}")
+            continue
         target = root / Path(normalized)
         if not target.is_file():
             issues.append(f"edit file does not exist: {file_edits[0]['raw_path']}")
@@ -503,6 +508,13 @@ def _run_git_apply(
     root = Path(workspace_root).resolve()
     if not root.is_dir():
         return False, f"workspace directory does not exist: {root}"
+    paths, parse_issues = parse_unified_diff(patch)
+    if parse_issues:
+        return False, f"invalid patch: {'; '.join(parse_issues)}"
+    for name in paths:
+        link_issue = _unsafe_link_component(root, name)
+        if link_issue:
+            return False, f"unsafe patch path: {link_issue}"
     command = [executable, "apply", "--unidiff-zero", "--whitespace=nowarn"]
     if check:
         command.append("--check")
@@ -661,6 +673,8 @@ def parse_unified_diff(patch: str) -> tuple[tuple[str, ...], list[str]]:
 def _normalize_diff_path(raw_path: str) -> tuple[str | None, str | None]:
     if raw_path == "/dev/null":
         return None, None
+    if raw_path.startswith('"') or raw_path.endswith('"'):
+        return None, f"patch path is quoted: {raw_path}"
     path = raw_path[2:] if raw_path[:2] in {"a/", "b/"} else raw_path
     path = path.replace("\\", "/")
     if not path or path.startswith("/") or re.match(r"^[A-Za-z]:", path):
@@ -669,6 +683,41 @@ def _normalize_diff_path(raw_path: str) -> tuple[str | None, str | None]:
     if ".." in parts:
         return None, f"patch path escapes workspace: {raw_path}"
     return "/".join(parts), None
+
+
+def _unsafe_link_component(root: Path, relative: str) -> str | None:
+    """Reject a workspace-relative path that escapes via or traverses a link.
+
+    Any symlink/junction/reparse point in the path is refused, even when it
+    points at another location inside the workspace. This matches scratch
+    copies, which refuse all links rather than retaining them.
+    """
+
+    path = Path(relative)
+    if path.is_absolute() or path.drive or ".." in path.parts:
+        return f"escapes workspace: {relative}"
+    candidate = root
+    for part in path.parts:
+        if part in {"", "."}:
+            continue
+        candidate = candidate / part
+        try:
+            info = candidate.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            break  # git apply may still create the missing tail
+        except OSError:
+            return f"cannot inspect path safely: {relative}"
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return f"traverses a link or reparse point: {relative}"
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return f"cannot resolve path safely: {relative}"
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return f"escapes workspace: {relative}"
+    return None
 
 
 def _normalize_task_path(path: str) -> str:

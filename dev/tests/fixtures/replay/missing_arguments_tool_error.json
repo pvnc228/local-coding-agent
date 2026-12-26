@@ -1,0 +1,41 @@
+{
+  "name": "missing_arguments_tool_error",
+  "description": "Missing required tool arguments return structured policy errors; the model continues to a valid final answer.",
+  "source": "canonical S33 missing tool arguments",
+  "tags": ["missing_arguments", "tool_policy_error"],
+  "task": {
+    "id": "replay-missing-args",
+    "goal": "Inspect src/value.py.",
+    "files": ["src/value.py"],
+    "checks": []
+  },
+  "controller": {"max_turns": 5, "max_retries": 1, "max_repair_rounds": 0},
+  "workspace": {"src/value.py": "VALUE = 1\n"},
+  "responses": [
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "tool_calls": [{"function": {"name": "propose_patch", "arguments": {}}}]
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"status\":\"candidate\",\"summary\":\"No change needed.\",\"patch\":\"\",\"checks\":[],\"risks\":[]}"
+      }
+    }
+  ],
+  "expected": {
+    "status": "accepted",
+    "model_calls": 3,
+    "audit_events_include": ["tool_policy_error"],
+    "audit_counts": {"tool_policy_error": 2},
+    "messages_include": ["path must be a non-empty string", "ERR_MISSING_CHANGES"]
+  }
+}

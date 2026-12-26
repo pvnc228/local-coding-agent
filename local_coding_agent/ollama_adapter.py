@@ -76,6 +76,197 @@ BACKEND_OFFLINE_HINT = (
     "Start it with `ollama serve` (or launch llama-server for llama.cpp/OpenAI-compatible profiles), then retry."
 )
 
+DIAGNOSTIC_HINTS = {
+    "backend_offline": BACKEND_OFFLINE_HINT,
+    "backend_error": "The model backend returned an error. Check backend logs or verify the model is installed (`ollama list` or llama.cpp /v1/models).",
+    "backend_timeout": "The model backend did not respond before the timeout. Check that it is running and not busy loading a model.",
+    "endpoint_mismatch": (
+        "The endpoint does not match the configured provider. Ollama uses http://127.0.0.1:11434 (/api/*); "
+        "llama.cpp/OpenAI-compatible servers use http://127.0.0.1:8080 (/v1/*)."
+    ),
+    "model_alias_missing": (
+        "The configured model alias is not served by the backend. Check `ollama list` or llama-server `--alias`, "
+        "or update `--model-alias`/`--endpoint`."
+    ),
+    "protocol_error": "The backend returned an invalid or incomplete response. Check the server log and version.",
+    "context_overflow": "The model context window is too small for the prompt. Reduce scope/context or raise num_ctx within the model limit.",
+    "runtime_missing": "A required runtime or package is missing. Install the dependency or check PATH.",
+    "text_response_instead_of_tool_call": (
+        "The model answered with plain text instead of a native tool call. Check the chat template "
+        "(llama-server: `--jinja`), verify the model supports tools, or choose a tool-capable profile."
+    ),
+    "empty_model_response": "The model returned neither text nor a tool call. Check backend logs and the prompt/context budget.",
+    "unknown": "Unexpected failure. Check the backend and MCP logs.",
+}
+
+
+def diagnostic_hint(kind: str | None) -> str | None:
+    if not isinstance(kind, str):
+        return None
+    return DIAGNOSTIC_HINTS.get(kind)
+
+
+def diagnostic_result(
+    kind: str,
+    *,
+    message: str,
+    stage: str = "endpoint",
+    runtime: str | None = None,
+    endpoint: str | None = None,
+    alias: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "stage": stage,
+        "message": message,
+        "hint": diagnostic_hint(kind),
+        "runtime": runtime,
+        "endpoint": endpoint,
+        "alias": alias,
+    }
+
+
+def _looks_like_missing_model(message: str) -> bool:
+    lower = message.lower()
+    if "model" in lower and any(
+        word in lower for word in ("not found", "unknown", "does not exist", "no such", "missing", "not available", "failed to load", "404")
+    ):
+        return True
+    if "alias" in lower and any(word in lower for word in ("not found", "unknown", "missing", "not available")):
+        return True
+    return False
+
+
+def classify_diagnostic_error(
+    error: Exception,
+    *,
+    profile: Any | None = None,
+    endpoint: str | None = None,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    """Classify a backend/transport failure for diagnostics and CLI payloads.
+
+    Keeps ``classify_backend_error`` unchanged for the controller loop while
+    exposing one stable kind/hint vocabulary for doctor, CLI and MCP verify.
+    """
+    runtime = getattr(profile, "provider", None)
+    target_endpoint = endpoint or getattr(profile, "endpoint", None)
+    alias = getattr(profile, "model", None)
+    chosen_stage = stage or "endpoint"
+    message = str(error) or type(error).__name__
+
+    if isinstance(error, OllamaError):
+        if error.kind == "transport":
+            kind = "backend_offline"
+        elif error.kind == "timeout":
+            kind = "backend_timeout"
+        elif error.kind == "http":
+            if _looks_like_missing_model(message):
+                kind = "model_alias_missing"
+                chosen_stage = stage or "alias"
+            elif error.status_code in (404, 405):
+                kind = "endpoint_mismatch"
+            elif "exceed_context_size_error" in message or "exceeds the available context size" in message:
+                kind = "context_overflow"
+            else:
+                kind = "backend_error"
+        elif error.kind == "invalid_json" or error.kind == "stream_protocol" or error.kind == "stream_closed":
+            kind = "protocol_error"
+        elif error.kind == "unsupported":
+            kind = "backend_error"
+        elif error.kind == "thinking_truncated":
+            kind = "context_overflow"
+        else:
+            kind = "backend_error"
+    elif isinstance(error, (ModuleNotFoundError, ImportError)):
+        kind = "runtime_missing"
+        chosen_stage = stage or "runtime"
+    elif isinstance(error, FileNotFoundError):
+        kind = "runtime_missing"
+        chosen_stage = stage or "runtime"
+    elif isinstance(error, TimeoutError):
+        kind = "backend_timeout"
+    elif "exceed_context_size_error" in message or "exceeds the available context size" in message:
+        kind = "context_overflow"
+    else:
+        kind = "backend_error" if chosen_stage in ("endpoint", "backend", "tool_call") else "unknown"
+
+    return diagnostic_result(
+        kind,
+        message=message,
+        stage=chosen_stage,
+        runtime=runtime,
+        endpoint=target_endpoint,
+        alias=alias,
+    )
+
+
+def model_alias_served(expected: str, models: Any, provider: str = "ollama") -> bool:
+    """Check whether a configured model/alias is present in a served-model list."""
+    if not isinstance(expected, str) or not expected.strip():
+        return False
+    names = [name for name in models if isinstance(name, str)] if isinstance(models, (list, tuple, set)) else []
+    if expected in names:
+        return True
+    if expected.lower().endswith(".gguf") and expected[:-5] in names:
+        return True
+    if provider == "ollama" and ":" not in expected and f"{expected}:latest" in names:
+        return True
+    return False
+
+
+def classify_missing_alias(profile: Any, served_models: Any) -> dict[str, Any]:
+    names = [name for name in served_models if isinstance(name, str)] if isinstance(served_models, (list, tuple)) else []
+    examples = ", ".join(names[:8]) if names else "(none)"
+    message = (
+        f"model alias {getattr(profile, 'model', None)!r} is not served at "
+        f"{getattr(profile, 'endpoint', None)}; available: {examples}"
+    )
+    return diagnostic_result(
+        "model_alias_missing",
+        message=message,
+        stage="alias",
+        runtime=getattr(profile, "provider", None),
+        endpoint=getattr(profile, "endpoint", None),
+        alias=getattr(profile, "model", None),
+    )
+
+
+def classify_model_response(response: Any) -> dict[str, Any]:
+    """Diagnose whether a tool-enabled reply used a native tool call or plain text."""
+    message = response.get("message") if isinstance(response, dict) else None
+    if not isinstance(message, dict):
+        return diagnostic_result("protocol_error", message="model response has no message object", stage="tool_call")
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        return diagnostic_result(
+            "native_tool_call",
+            message=f"model returned {len(tool_calls)} native tool call(s)",
+            stage="tool_call",
+        )
+    content = message.get("content")
+    text = content.strip() if isinstance(content, str) else ""
+    if not text:
+        return diagnostic_result("empty_model_response", message="model returned an empty message without tool calls", stage="tool_call")
+    return diagnostic_result(
+        "text_response_instead_of_tool_call",
+        message=f"model returned {len(text)} characters of text without native tool_calls",
+        stage="tool_call",
+    )
+
+
+def backend_error_payload(
+    error: Exception,
+    *,
+    profile: Any | None = None,
+    endpoint: str | None = None,
+) -> dict[str, Any]:
+    diagnosis = classify_diagnostic_error(error, profile=profile, endpoint=endpoint)
+    error_payload: dict[str, Any] = {"kind": diagnosis["kind"], "message": diagnosis["message"]}
+    if diagnosis.get("hint"):
+        error_payload["hint"] = diagnosis["hint"]
+    return {"status": "failed", "error": error_payload}
+
 
 def _strip_reasoning_text(content: str) -> str:
     """Remove model-internal ``<think>`` blocks before history is reused."""

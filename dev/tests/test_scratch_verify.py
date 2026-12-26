@@ -1,5 +1,6 @@
 """Real subprocess evidence must come from patched bytes in a private copy."""
 import hashlib
+import os
 from pathlib import Path
 from threading import Event
 
@@ -88,5 +89,20 @@ def test_symlink_to_original_is_never_followed(tmp_path):
     except OSError:
         pytest.skip('symlink privilege unavailable')
     verdict = verify_in_scratch(tmp_path, PATCH, task)
+    assert verdict.state == 'unavailable'
+    assert (tmp_path / 'value.py').read_bytes() == b'VALUE = 1\r\n'
+
+
+def test_junction_to_original_is_never_followed(tmp_path):
+    if os.name != 'nt':
+        pytest.skip('junctions are Windows-only')
+    import _winapi
+    task = fixture(tmp_path)
+    link = tmp_path / 'link'
+    _winapi.CreateJunction(str(tmp_path), str(link))
+    try:
+        verdict = verify_in_scratch(tmp_path, PATCH, task)
+    finally:
+        os.rmdir(link)
     assert verdict.state == 'unavailable'
     assert (tmp_path / 'value.py').read_bytes() == b'VALUE = 1\r\n'

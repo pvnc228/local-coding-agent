@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .task import TaskEnvelope
 
@@ -63,15 +63,5 @@ def decompose(task: TaskEnvelope, budget: TaskBudget) -> Decomposition:
     for index in range(count):
         start = index * budget.max_files
         files = task.files[start : start + budget.max_files]
-        children.append(
-            TaskEnvelope(
-                id=f"{task.id}#{index + 1}",
-                goal=task.goal,
-                files=files,
-                context=task.context,
-                constraints=task.constraints,
-                checks=task.checks,
-                acceptance=task.acceptance,
-            )
-        )
+        children.append(replace(task, id=f"{task.id}#{index + 1}", files=files))
     return Decomposition(tuple(children))
