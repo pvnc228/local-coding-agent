@@ -37,6 +37,8 @@ def test_scratch_runs_patched_bytes_and_preserves_original(tmp_path, command, st
     assert verdict.state == state
     assert verdict.passed == (state == 'passed')
     assert verdict.checks[0]['exit_code'] == (0 if state == 'passed' else 7)
+    checked = next(e for e in audit if e['event'] == 'post_apply_check')
+    assert checked['patch_sha256'] == hashlib.sha256(PATCH.encode()).hexdigest()
     assert digest(tmp_path) == before
     assert any(e['event'] == 'scratch_cleanup' for e in audit)
 

@@ -279,8 +279,41 @@ def redact_check_output(text: str) -> str:
     return masked
 
 
+def _patch_excerpt(patch: str, file: str, number: int, *, closing: bool) -> list[str]:
+    """Use only the new side of a validated hunk. Never open a diagnostic path."""
+    target = False
+    current = None
+    excerpt = []
+    tail = []
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            target = False
+            current = None
+        elif current is None and line.startswith("+++ b/"):
+            target = line[6:] == file
+        elif target and line.startswith("@@ "):
+            match = re.match(r"@@ -[0-9]+(?:,[0-9]+)? [+]([0-9]{1,9})(?:,[0-9]+)? @@", line)
+            current = int(match[1]) if match else None
+        elif current is not None and line.startswith((" ", "+")):
+            if line.startswith("+") and current < number:
+                tail = [*tail[-2:], (current, line[1:])]
+            if abs(current - number) <= 1:
+                excerpt.append((current, line[1:]))
+            current += 1
+    context = []
+    if not any(n == number for n, _ in excerpt):
+        if not closing or not tail:
+            return []
+        context.append("Diagnostic outside the hunk. Last added lines before it:")
+        excerpt = tail
+    context.extend(f"{n}: {redact_check_output(code)[:160]}" for n, code in excerpt)
+    if closing:
+        context.append("Check for an unclosed delimiter. Finish the replacement before returning JSON.")
+    return context
+
+
 def test_failure_prescription(checks: Sequence[Mapping[str, Any]], files: Sequence[str],
-                              *, max_bytes: int = 1500) -> dict[str, Any]:
+                              *, max_bytes: int = 1500, patch: str = "") -> dict[str, Any]:
     """Last failure only, with deterministic pytest/unittest/generic excerpts."""
     import json
 
@@ -294,7 +327,31 @@ def test_failure_prescription(checks: Sequence[Mapping[str, Any]], files: Sequen
         selected = identities + [line[:350] for line in raw_lines if (
             line.startswith(('E ', 'E\t')) or re.match(r'^\w*(?:Error|Exception):', line.strip()) or
             'assert ' in line or any(f in line and (': ' in line or 'line ' in line) for f in files))]
+        # VSTest writes the failure to stdout, often far above the stack tail.
+        # xUnit may put the test identity in stderr instead.
+        if any("[xUnit.net" in line and "[FAIL]" in line for line in raw_lines) or any(
+            line.lstrip().startswith("Assert.") and "Failure" in line for line in raw_lines
+        ):
+            in_message = False
+            details = []
+            for line in raw_lines:
+                stripped = line.strip()
+                if stripped in ("Error Message:", "Сообщение об ошибке:"):
+                    in_message = True
+                elif stripped in ("Stack Trace:", "Трассировка стека:") or stripped.startswith("at "):
+                    in_message = False
+                elif stripped.startswith(("Expected:", "Actual:")):
+                    label, _, value = stripped.partition(":")
+                    details.append((label + ":" + redact_check_output(value))[:350])
+                elif (in_message and stripped) or stripped.startswith("Assert.") or (
+                    stripped.startswith("[xUnit.net") and "[FAIL]" in stripped
+                ):
+                    details.append(stripped[:350])
+                if len(details) >= 12:
+                    break
+            selected = details + selected
         diagnostics = []
+        excerpt = []
         for line in raw_lines:
             match = re.match(r"^(.*?)\((\d+,\d+)\): (error CS\d+: .*)", line.strip())
             if match:
@@ -304,9 +361,16 @@ def test_failure_prescription(checks: Sequence[Mapping[str, Any]], files: Sequen
                     if path == relative or path.endswith("/" + relative):
                         detail = match[3].rsplit(" [", 1)[0]
                         diagnostics.append(f"{relative}({match[2]}): {detail}"[:350])
+                        if patch and len(diagnostics) == 1:
+                            number = match[2].split(",")[0]
+                            if len(number) <= 9:
+                                closing = bool(re.search(
+                                    r"(?:[)\]}]['\"]?\s+expected|требуется\s+['\"]?[)\]}])", detail, re.I
+                                ))
+                                excerpt = _patch_excerpt(patch, relative, int(number), closing=closing)
                         break
         if diagnostics:
-            selected = list(dict.fromkeys(diagnostics))
+            selected = list(dict.fromkeys([diagnostics[0], *excerpt, *diagnostics[1:]]))
         lines.append(f"exit_code={check.get('exit_code')}; timeout={bool(check.get('timeout'))}")
         lines.extend(selected[:12] if selected else [line[:350] for line in raw_lines[-8:]])
     lines = [neutralize_untrusted(line) for line in lines]

@@ -329,6 +329,32 @@ class RepositoryToolsTests(unittest.TestCase):
             "VALUE = 42\n",
         )
 
+    def test_propose_patch_rejects_edits_that_leave_the_file_unchanged(self):
+        tools = BoundedRepositoryTools(self.workspace, self.task)
+        for pairs in (
+            [("42", "42")],
+            [("VALUE = 42", "VALUE = 42\n")],
+            [("42", "43"), ("43", "42")],
+        ):
+            with self.subTest(pairs=pairs):
+                result = tools.execute("propose_patch", {"edits": [
+                    {"file": "src/allowed.py", "search": old, "replace": new}
+                    for old, new in pairs
+                ]})
+                self.assertFalse(result.get("ok", True))
+                self.assertIn("no changes", result["error"])
+                self.assertNotIn("patch", result)
+
+    def test_propose_patch_preserves_final_newline_only_change(self):
+        path = self.workspace / "src/allowed.py"
+        path.write_bytes(b"VALUE = 42")
+        tools = BoundedRepositoryTools(self.workspace, self.task)
+        result = tools.execute("propose_patch", {"edits": [
+            {"file": "src/allowed.py", "search": "VALUE = 42", "replace": "VALUE = 42\n"}
+        ]})
+        self.assertIn("No newline at end of file", result["patch"])
+        self.assertEqual(path.read_bytes(), b"VALUE = 42")
+
     def test_propose_patch_rejects_edits_with_bad_search(self):
         tools = BoundedRepositoryTools(self.workspace, self.task)
         result = tools.execute(

@@ -152,6 +152,8 @@ def _build_edit_diff(
 
     old_lines = _split_edit_lines(search)
     new_lines = _split_edit_lines(replace)
+    if old_lines == new_lines and old_no_newline == new_no_newline:
+        raise ValueError(f"edit makes no changes: {path}")
     header = f"@@ -{start_line},{len(old_lines)} +{start_line},{len(new_lines)} @@"
     body: list[str] = []
     for position, line in enumerate(old_lines):
@@ -296,7 +298,7 @@ def resolve_edits(
         else:
             current_content = original_content
             file_ok = True
-            for e in file_edits:
+            for position, e in enumerate(file_edits, 1):
                 search = e["search"]
                 replace = e["replace"]
                 raw_path = e["raw_path"]
@@ -304,7 +306,13 @@ def resolve_edits(
                     current_content, search, replace
                 )
                 if count == 0:
-                    issues.append(f"edit search block not found: {raw_path}")
+                    if position > 1 and _match_edit_block(original_content, search, replace)[2]:
+                        issues.append(
+                            f"search for edit {position} in {raw_path} was removed by an earlier edit. "
+                            "Combine overlapping edits into one replacement against the original file."
+                        )
+                    else:
+                        issues.append(f"edit search block not found: {raw_path}")
                     file_ok = False
                     break
                 if count > 1:
@@ -312,7 +320,9 @@ def resolve_edits(
                     file_ok = False
                     break
                 current_content = current_content.replace(search, replace, 1)
-            if file_ok:
+            if file_ok and current_content == original_content:
+                issues.append(f"edits make no changes: {normalized}")
+            elif file_ok:
                 diff_lines = list(
                     difflib.unified_diff(
                         original_content.splitlines(keepends=True),

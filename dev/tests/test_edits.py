@@ -54,6 +54,29 @@ class SearchReplaceResolutionTests(unittest.TestCase):
         self.assertIn("+VALUE = 2\n", patch)
         self.assertNotIn("+VALUE = 2\n\\ No newline at end of file", patch)
 
+    def test_later_search_removed_by_an_earlier_edit(self):
+        path = "src/allowed.py"
+        original = "return sorted(set(values))"
+        for search, expected in [
+            (original, "earlier edit"),
+            ("sorted(set(values))", "earlier edit"),
+            ("missing", "block not found"),
+            ("return values", None),
+        ]:
+            with self.subTest(search=search):
+                patch, _, issues = resolve_edits(
+                    self.workspace,
+                    [{"file": path, "search": original, "replace": "return values"},
+                     {"file": path, "search": search, "replace": "return []"}],
+                    allowed_files={path}, max_files=1, max_patch_bytes=32000,
+                )
+                if expected is None:
+                    self.assertEqual(issues, [])
+                    self.assertIn("+    return []", patch)
+                else:
+                    self.assertEqual(patch, "")
+                    self.assertIn(expected, issues[0])
+
     def _resolve(self, search, replace):
         return resolve_edits(
             self.workspace,

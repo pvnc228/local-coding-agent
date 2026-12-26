@@ -84,8 +84,18 @@ def _handle_delegate(args: argparse.Namespace) -> int:
         if getattr(args, 'num_predict', None) is not None and args.num_predict <= 0:
             raise ValueError('num-predict must be positive')
         repair_rounds = getattr(args, 'repair_rounds', 2)
+        recover_edits_json = getattr(args, 'recover_edits_json', False)
+        recover_check_quotes = getattr(args, 'recover_check_quotes', False)
+        direct_edits = getattr(args, 'direct_edits', False)
+        if direct_edits and len(task.files) != 1:
+            raise ValueError('--direct-edits requires exactly one task file')
         samples = getattr(args, 'samples', 1)
         strategy = getattr(args, 'strategy', 'single')
+        for enabled, flag in ((direct_edits, '--direct-edits'),
+                              (recover_edits_json, '--recover-edits-json'),
+                              (recover_check_quotes, '--recover-check-quotes')):
+            if enabled and (not task.checks or repair_rounds <= 0 or strategy != 'single'):
+                raise ValueError(f'{flag} requires task checks, positive --repair-rounds and --strategy single')
         max_model_calls = getattr(args, 'max_model_calls', 30)
         if not 0 <= repair_rounds <= 5 or not 1 <= samples <= 5 or not 1 <= max_model_calls <= 100:
             raise ValueError('quality limits out of range: repairs 0..5, samples 1..5, model calls 1..100')
@@ -136,7 +146,9 @@ def _handle_delegate(args: argparse.Namespace) -> int:
                     cl = build_client(prof)
                     result = run_quality(task, lambda _: Controller(
                         cl, args.workspace, max_turns=args.max_turns, cancel_event=cancel_ev,
-                        max_repair_rounds=repair_rounds), max_model_calls=max_model_calls // drafts,
+                        max_repair_rounds=repair_rounds, recover_edits_json=recover_edits_json,
+                        recover_check_quotes=recover_check_quotes, direct_edits=direct_edits),
+                        max_model_calls=max_model_calls // drafts,
                         cancel_event=cancel_ev)
                     if result.get('status') == 'accepted' and task.checks and result.get('verification', {}).get('mode') != 'scratch':
                         verdict = verify_in_scratch(args.workspace, result.get('patch') or '', task,
@@ -170,7 +182,9 @@ def _handle_delegate(args: argparse.Namespace) -> int:
                 sampled = profile if index == 0 else replace(profile,
                     temperature=(0.2, 0.5, 0.8)[(index - 1) % 3], seed=(profile.seed or 0) + index)
                 return Controller(build_client(sampled), args.workspace, max_turns=args.max_turns,
-                                  max_repair_rounds=repair_rounds, system_contract=profile.system_contract)
+                                  max_repair_rounds=repair_rounds, system_contract=profile.system_contract,
+                                  recover_edits_json=recover_edits_json, recover_check_quotes=recover_check_quotes,
+                                  direct_edits=direct_edits)
             result = run_quality(task, controller_factory, samples=samples, strategy=strategy,
                                  max_model_calls=max_model_calls)
             if args.apply and result.get('status') == 'accepted' and result.get('patch'):

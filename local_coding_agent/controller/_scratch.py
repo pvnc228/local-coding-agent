@@ -235,7 +235,7 @@ def verify_in_scratch(workspace: str | Path, patch: str, task: TaskEnvelope, *,
                     return ScratchVerdict(state='apply_failed', detail=detail[:500])
             checks, passed = run_post_apply_checks(
                 task, ScratchTools(scratch, task, cancel_event=cancel_event),
-                active_cancel=cancel_event, audit=audit)
+                active_cancel=cancel_event, audit=audit, patch=patch)
             audit.append({'event': 'scratch_verified', 'passed': passed})
             return ScratchVerdict(passed, checks, 'passed' if passed else 'failed')
     except ToolCancelled:

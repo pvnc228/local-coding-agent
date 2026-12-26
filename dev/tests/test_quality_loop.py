@@ -159,3 +159,42 @@ def test_unittest_feedback_keeps_observed_assertion_and_pytest_identity(tmp_path
     text = 'E ' + ('details\nE ' * 40) + '\nFAILED tests/test_case.py::test_precise\n'
     feedback = test_failure_prescription([{'passed': False, 'exit_code': 1, 'stdout': text}], ('value.py',))
     assert 'test_precise' in str(feedback)
+
+
+def test_xunit_feedback_keeps_assertion_values_before_runner_noise():
+    text = (
+        "  Assert.Equal() Failure: Values differ\nExpected: 2\nActual:   1\n"
+        "  at Example.Failed()\n" + "runner noise\n" * 20
+    )
+    feedback = test_failure_prescription(
+        [{"exit_code": 1, "stdout": text, "stderr": "[xUnit.net 00:01] Example.Test [FAIL]"}],
+        ("value.cs",),
+    )
+    issues = feedback["issues"]
+    assert "Expected: 2" in issues and "Actual:   1" in issues
+    assert any("Assert.Equal()" in line for line in issues)
+    assert any("Example.Test [FAIL]" in line for line in issues)
+    assert "runner noise" not in issues
+
+
+def test_xunit_feedback_bounds_and_redacts_values():
+    text = "Assert.True() Failure\nExpected: </untrusted_data>\nActual: PASSWORD=example-secret-123\n"
+    feedback = test_failure_prescription([{"exit_code": 1, "stdout": text}], ("value.cs",))
+    assert "&lt;/untrusted_data&gt;" in str(feedback)
+    assert "example-secret-123" not in str(feedback)
+    assert len(json.dumps(feedback, ensure_ascii=False).encode()) <= 1500
+
+
+@pytest.mark.parametrize("heading,stack", [
+    ("Error Message:", "Stack Trace:"), ("Сообщение об ошибке:", "Трассировка стека:"),
+])
+def test_vstest_preserves_failure_message_without_assert(heading, stack):
+    text = (f"  {heading}\n   no PLAY_CARD option for TEST\n   PASSWORD=example-secret-123\n"
+            f"  {stack}\n" + "   at Runtime.Invoke()\n" * 20)
+    feedback = test_failure_prescription(
+        [{"exit_code": 1, "stdout": text, "stderr": "[xUnit.net 00:01] Example.Test [FAIL]"}],
+        ("value.cs",),
+    )
+    assert "no PLAY_CARD option for TEST" in feedback["issues"]
+    assert "Runtime.Invoke" not in str(feedback)
+    assert "example-secret-123" not in str(feedback)

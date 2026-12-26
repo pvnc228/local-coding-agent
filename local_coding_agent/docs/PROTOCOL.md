@@ -68,6 +68,41 @@ Default task limits:
 
 ## Candidate verification and quality strategies
 
+The experimental CLI flag `delegate --recover-edits-json` is off by default.
+It requires the single strategy, at least one task check and positive repair
+rounds. For a response ending with `stop`, it can remove one redundant
+`"patch":` immediately before `"edits":` in a candidate containing only
+`status`, `summary` and a nonempty list of file/search/replace edits.
+Recovery rejects duplicate keys and additional fields. The audit event
+`edits_json_recovered` records the turn. Scope, validation and scratch
+checks still determine acceptance. MCP behavior is unchanged.
+
+The independent CLI experiment `delegate --recover-check-quotes` has the
+same prerequisites and is also off by default. Exact `run_tests` commands
+take precedence. If the sole argument matches a listed check with one
+extra backslash before every double quote, the controller selects that
+original check before duplicate detection. The audit records
+`check_quotes_recovered`. Other characters, including path separators,
+must match exactly. A check requested before a patch runs on the scratch
+baseline and may add build time. With this flag, repeating the command
+after a changed patch counts as a new check.
+
+The experimental CLI flag `delegate --direct-edits` requires exactly one
+task file, the single strategy, at least one check and positive repair
+rounds. It is off by default. After a standalone, complete `read_file`
+before a patch, the controller sends JSON metadata followed by the marked,
+redacted source as text. It requests a structured candidate with nonempty
+`edits` and an empty tool menu. Truncated and focused reads keep the normal
+tool loop. On scratch failure, the model sees the previous edits and must
+target the original file again. For a C# compiler diagnostic inside a
+patch hunk, feedback can include the reported line and one line on each
+side from the proposed diff. If a missing closing delimiter is reported
+after a hunk, feedback can instead show up to three preceding added lines,
+labelled separately from the diagnostic. The controller never opens a path supplied
+by the diagnostic. The usual scope, validation, call budget
+and scratch checks still apply. The model backend must support structured
+output for schema enforcement. MCP and model profiles are unchanged.
+
 `delegate` and `delegate_code` share `run_quality`: `samples` defaults to 1
 (cap 5), `strategy` defaults to `single`, and `max_model_calls` defaults to 30
 (cap 100). The call budget includes planners, children, samples, and repairs.

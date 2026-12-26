@@ -220,10 +220,13 @@ class BoundedRepositoryTools:
     def audit_events(self) -> tuple[dict[str, Any], ...]:
         return tuple(dict(event) for event in self._audit_events)
 
-    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def require_unblocked(self, name: str, arguments: dict[str, Any]) -> None:
         if name in self.blocked_tools:
             self._record(name, arguments, False, f"tool '{name}' is blocked in read-only mode")
             raise ToolPolicyError(f"tool '{name}' is blocked in read-only mode")
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.require_unblocked(name, arguments)
         if name not in {"list_files", "read_file", "search_text", "propose_patch", "run_tests"}:
             self._record(name, arguments, False, "unknown tool")
             raise ToolPolicyError(f"unknown tool: {name}")

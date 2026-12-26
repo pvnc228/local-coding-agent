@@ -7,6 +7,7 @@ and real subprocess checks, so no self-reported model evidence is trusted.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 from unittest.mock import patch as mock_patch
@@ -90,6 +91,8 @@ def test_applies_when_checks_pass(tmp_path):
 
     assert result.get("applied") is True
     assert result["outcome"] == "applied"
+    checked = next(e for e in result["audit"] if e["event"] == "post_apply_check")
+    assert checked["patch_sha256"] == hashlib.sha256(patch.encode()).hexdigest()
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "VALUE = 2\n"
     observed = result["checks"][0]
     assert observed["command"] == PASS_CHECK

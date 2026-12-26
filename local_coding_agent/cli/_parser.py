@@ -88,6 +88,12 @@ def build_parser() -> argparse.ArgumentParser:
     del_p.add_argument("--endpoint", help="Override Ollama/OpenAI endpoint")
     del_p.add_argument("--max-turns", type=int, default=None, help="Optional hard cap on conversation turns (default: bounded by context window)")
     del_p.add_argument('--repair-rounds', type=int, default=2, help='Targeted-check repair rounds, 0 disables scratch verification (0..5)')
+    del_p.add_argument('--recover-edits-json', action='store_true',
+                       help='Experimental: recover a redundant patch label before edits (single strategy, checks and positive repair rounds required)')
+    del_p.add_argument('--direct-edits', action='store_true',
+                       help='Experimental: request structured edits after a full read (one file, single strategy, checks and positive repair rounds required)')
+    del_p.add_argument('--recover-check-quotes', action='store_true',
+                       help='Experimental: match escaped double quotes to an existing check (single strategy, checks and positive repair rounds required)')
     del_p.add_argument('--samples', type=int, default=1, help='Sequential candidate samples (1..5)')
     del_p.add_argument('--strategy', choices=['single', 'tests', 'plan', 'per_file', 'by_files'], default='single', help='Execution strategy; dependent steps accumulate in a private copy')
     del_p.add_argument('--max-model-calls', type=int, default=30, help='Total model-call budget including repairs and planning (1..100)')

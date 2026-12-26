@@ -25,6 +25,7 @@ def run_post_apply_checks(
     *,
     active_cancel: Event | None,
     audit: list[dict[str, Any]],
+    patch: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Run each allowlisted check against the already-applied workspace.
 
@@ -35,6 +36,7 @@ def run_post_apply_checks(
     checks: list[dict[str, Any]] = []
     if not task.checks:
         raise ToolPolicyError("at least one targeted check is required before apply")
+    patch_hash = hashlib.sha256(patch.encode("utf-8")).hexdigest() if patch is not None else None
     for command in task.checks:
         if active_cancel is not None and active_cancel.is_set():
             raise ToolCancelled("task was cancelled")
@@ -51,6 +53,7 @@ def run_post_apply_checks(
         audit.append(
             {
                 "event": "post_apply_check",
+                "patch_sha256": patch_hash,
                 "command": command,
                 "passed": check["passed"],
                 "exit_code": check.get("exit_code"),
@@ -265,7 +268,7 @@ def mediated_apply(
     annotate_test_edits(result, task, changed)
     try:
         post_checks, post_checks_passed = run_post_apply_checks(
-            task, tools, active_cancel=cancel_event, audit=audit
+            task, tools, active_cancel=cancel_event, audit=audit, patch=patch
         )
     except ToolCancelled:
         result["status"] = "failed"

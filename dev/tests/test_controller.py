@@ -531,6 +531,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(model.calls_seen, 2)
         self.assertEqual(result["model_calls"], 2)
         self.assertTrue(any(e.get("event") == "forced_final_turn" for e in result["audit"]))
+        responses = [e for e in result["audit"] if e["event"] == "model_response"]
+        self.assertEqual(responses[-1]["schema_requested"], False)
 
     def test_tiny_context_window_refuses_when_final_turn_cannot_fit(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -601,6 +603,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(result["status"], "accepted")
         self.assertIsNone(model.response_formats[0])
         final_format = model.response_formats[1]
+        responses = [e for e in result["audit"] if e["event"] == "model_response"]
+        self.assertEqual([e["schema_requested"] for e in responses], [False, True])
         self.assertEqual(final_format["type"], "json_schema")
         schema = final_format["json_schema"]["schema"]
         self.assertEqual(

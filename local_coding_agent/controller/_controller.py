@@ -48,6 +48,33 @@ _FINAL_RESULT_SCHEMA: dict[str, Any] = {
 }
 
 
+_DIRECT_EDITS_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "candidate",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["candidate"]},
+                "summary": {"type": "string"},
+                "edits": {
+                    "type": "array", "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {k: {"type": "string"} for k in ("file", "search", "replace")},
+                        "required": ["file", "search", "replace"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["status", "summary", "edits"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 def _is_context_overflow(error: Exception) -> bool:
     return bool(_CONTEXT_OVERFLOW_RE.search(str(error)))
 
@@ -141,6 +168,39 @@ def _repair_json_string_quotes(text: str) -> str:
     return "".join(out)
 
 
+def _recover_edits_json(content: Any) -> dict[str, Any] | None:
+    """Remove one redundant patch label from an otherwise strict edits candidate."""
+    if not isinstance(content, str) or not content.lstrip().startswith("{"):
+        return None
+    fixed, count = re.subn(r'"patch"\s*:\s*(?="edits"\s*:)', "", content)
+    if count != 1:
+        return None
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    try:
+        obj = json.loads(fixed, object_pairs_hook=unique_object)
+        if set(obj) != {"status", "summary", "edits"} or obj["status"] != "candidate":
+            return None
+        if not isinstance(obj["summary"], str) or not obj["summary"].strip():
+            return None
+        if not isinstance(obj["edits"], list) or not obj["edits"]:
+            return None
+        for edit in obj["edits"]:
+            if not isinstance(edit, dict) or set(edit) != {"file", "search", "replace"}:
+                return None
+            if not all(isinstance(value, str) for value in edit.values()):
+                return None
+        json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        return obj
+    except (ValueError, RecursionError):
+        return None
+
+
 def _parse_json_object_text(content: Any) -> tuple[dict[str, Any], bool]:
     """Parse a model JSON object, tolerating malformed string contents."""
     if not isinstance(content, str) or not content.strip():
@@ -192,6 +252,9 @@ class Controller:
 
         max_retries: int = 1,
         max_repair_rounds: int = 2,
+        recover_edits_json: bool = False,
+        recover_check_quotes: bool = False,
+        direct_edits: bool = False,
 
         preflight_budget: TaskBudget = TaskBudget(),
         cancel_event: Event | None = None,
@@ -220,6 +283,9 @@ class Controller:
         self.max_context_bytes = max_context_bytes
         self.max_retries = max_retries
         self.max_repair_rounds = max_repair_rounds
+        self.recover_edits_json = recover_edits_json
+        self.recover_check_quotes = recover_check_quotes
+        self.direct_edits = direct_edits
         self._scratch_cache = None
         self.preflight_budget = preflight_budget
         self.cancel_event = cancel_event
@@ -401,6 +467,7 @@ class Controller:
         turn: int,
         *,
         mark_data: bool = False,
+        text_read: bool = False,
     ) -> str:
         if mark_data:
             payload = mark_tool_result(name, payload)
@@ -416,6 +483,9 @@ class Controller:
                 "turn": turn,
                 "count": count,
             })
+        if text_read:
+            metadata = {k: v for k, v in display.items() if k != "content"}
+            return json.dumps(metadata, ensure_ascii=False) + "\n" + display["content"]
         return json.dumps(display, ensure_ascii=False)
 
     def _call_model(
@@ -423,15 +493,15 @@ class Controller:
         messages: list[dict[str, Any]],
         menu: list[dict[str, Any]],
         response_format: dict[str, Any] | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         if response_format is None:
-            return self.model.chat(messages, tools=menu)
+            return self.model.chat(messages, tools=menu), False
         try:
-            return self.model.chat(messages, tools=menu, response_format=response_format)
+            return self.model.chat(messages, tools=menu, response_format=response_format), True
         except TypeError as error:
             if "response_format" not in str(error):
                 raise
-            return self.model.chat(messages, tools=menu)
+            return self.model.chat(messages, tools=menu), False
 
     def _run_turns(
         self,
@@ -458,6 +528,8 @@ class Controller:
         best_failures = float('inf')
         initial_messages = list(messages)
         focused_read = False
+        direct = False
+        previous_failed_patch = None
         turn = 0
         forced_final_used = False
         force_final_reason: str | None = None
@@ -527,11 +599,14 @@ class Controller:
                             "schema": _FINAL_RESULT_SCHEMA,
                         },
                     }
+                elif direct:
+                    menu = []
+                    response_format = _DIRECT_EDITS_FORMAT
                 self._redact_outbound_messages(messages, audit, turn)
                 future = executor.submit(self._call_model, messages, menu, response_format)
                 while True:
                     try:
-                        response = future.result(timeout=0.05)
+                        response, schema_requested = future.result(timeout=0.05)
                         break
                     except (TimeoutError, FuturesTimeoutError):
                         if active_cancel is not None and active_cancel.is_set():
@@ -573,8 +648,16 @@ class Controller:
                     failure["error"]["hint"] = diagnosis["hint"]
                 failure["error"]["stage"] = diagnosis.get("stage")
                 return failure
+            reason = None
+            if isinstance(response, dict):
+                reason = response.get("finish_reason") or response.get("done_reason")
+            # Provider fields may contain arbitrary text. Keep only known labels.
+            if reason not in (None, "stop", "length", "tool_calls", "content_filter", "unload"):
+                reason = "other"
             audit.append({
                 "event": "model_response",
+                "finish_reason": reason,
+                "schema_requested": schema_requested,
                 "turn": turn,
                 "eval_tokens": response.get('eval_count') if isinstance(response, dict) and type(response.get('eval_count')) is int else None,
                 "eval_duration_ns": int(response.get("eval_duration") or 0) if isinstance(response, dict) else 0,
@@ -645,6 +728,7 @@ class Controller:
             if tool_calls:
                 messages.append(message)
                 scratch_check_passed = False
+                start_direct = False
                 for call in tool_calls:
                     name = None
                     call_id = None
@@ -658,7 +742,23 @@ class Controller:
                                 "renames": arg_renames,
                                 "turn": turn,
                             })
+                        scratch_test = name == "run_tests" and self.max_repair_rounds > 0
+                        if scratch_test:
+                            # Scratch dispatch bypasses tools.execute on the original workspace.
+                            tools.require_unblocked(name, arguments)
+                        if scratch_test and self.recover_check_quotes and set(arguments) == {"command"}:
+                            requested = arguments["command"]
+                            if isinstance(requested, str) and requested not in task.checks:
+                                # Match forward from trusted checks. Never unescape a shell command.
+                                for check in task.checks:
+                                    if requested == check.replace('"', '\\"'):
+                                        arguments = {"command": check}
+                                        audit.append({"event": "check_quotes_recovered", "turn": turn})
+                                        break
                         signature_arguments = arguments
+                        if scratch_test and self.recover_check_quotes and last_patch:
+                            # The same command on a different proposed patch is a new check.
+                            signature_arguments = {"arguments": arguments, "patch": last_patch[-1]}
                         if name == "list_files" and "path" not in signature_arguments:
                             signature_arguments = {**arguments, "path": "."}
                         signature = json.dumps(
@@ -697,7 +797,7 @@ class Controller:
                                 )
                         else:
                             audit.append({"event": "tool_call", "name": name, "arguments": arguments, "turn": turn})
-                            if name == 'run_tests' and self.max_repair_rounds:
+                            if scratch_test:
                                 from dataclasses import replace
                                 command = arguments.get('command')
                                 if command not in task.checks:
@@ -738,6 +838,13 @@ class Controller:
                                     # Reserve most of the token window for tools, history and generation.
                                     result = focus_large_read(result, task.goal, self._read_window)
                                     focused_read = "start_line" in result
+                                start_direct = (
+                                    self.direct_edits and not direct and not last_patch
+                                    and len(task.files) == 1 and len(tool_calls) == 1
+                                    and bool(task.checks) and self.max_repair_rounds > 0
+                                    and not text_parse_errors and result.get("truncated") is False
+                                    and "start_line" not in result
+                                )
                                 path = arguments.get("path")
                                 if isinstance(path, str):
                                     viewed_files.add(path)
@@ -767,7 +874,7 @@ class Controller:
                             "role": "tool",
                             "tool_name": name,
                             "content": self._render_tool_content(
-                                name, result, audit, turn, mark_data=not duplicate_skipped
+                                name, result, audit, turn, mark_data=not duplicate_skipped, text_read=start_direct
                             ),
                         }
                         if call_id is not None:
@@ -823,6 +930,16 @@ class Controller:
                         audit.append({"event": "tool_result", "name": name or "unknown", "turn": turn})
                     except ToolCancelled:
                         return self._failure("failed", "cancelled", "task was cancelled", audit)
+                if start_direct:
+                    direct = True
+                    audit.append({"event": "direct_edits", "turn": turn})
+                    messages.append({
+                        "role": "user",
+                        "content": "The entire allowed file is above. Return a candidate JSON with minimal edits now. "
+                                   "Copy search exactly. The controller will test the edits.",
+                    })
+                    # Preserve one complete read exchange and its instruction across repairs.
+                    initial_messages.extend(messages[-3:])
                 if scratch_check_passed and last_patch:
                     accepted = self._accept_verified_last_patch(
                         task,
@@ -874,9 +991,28 @@ class Controller:
                 continue
 
             content = message.get("content")
+            recovered = None
+            if self.recover_edits_json and reason == "stop" and task.checks and self.max_repair_rounds:
+                recovered = _recover_edits_json(content)
             try:
-                parsed_result, json_repaired = self._parse_final_result_checked(content)
+                if recovered is None:
+                    parsed_result, json_repaired = self._parse_final_result_checked(content)
+                else:
+                    parsed_result, json_repaired = recovered, False
+                    audit.append({"event": "edits_json_recovered", "turn": turn})
             except (TypeError, ValueError, json.JSONDecodeError) as error:
+                # The decoder position refers to the last attempted JSON variant.
+                syntax = isinstance(error, json.JSONDecodeError)
+                audit.append({
+                    "event": "final_parse_error",
+                    "turn": turn,
+                    "kind": "json_syntax" if syntax else (
+                        "empty" if not isinstance(content, str) or not content.strip() else "not_object"
+                    ),
+                    "content_chars": len(content) if isinstance(content, str) else 0,
+                    "starts_with_object": isinstance(content, str) and content.lstrip().startswith("{"),
+                    "position": error.pos if syntax else None,
+                })
                 if not forced_final_turn and retries < self.max_retries:
                     retries += 1
                     attempts.append({"attempt": retries, "reason": "invalid_json"})
@@ -1001,6 +1137,11 @@ class Controller:
                     prescription = prescribe_all(list(report.issues)) if not lint_issues else (
                         "Исправь синтаксические ошибки: " + "; ".join(lint_issues)
                     )
+                    if direct and not lint_issues:
+                        prescription = (
+                            "Используй исходный файл выше. Каждый search должен точно совпадать "
+                            "с одним блоком исходного текста. Верни исправленный массив edits."
+                        )
                     feedback_msg = {
                         "role": "user",
                         "content": json.dumps(
@@ -1061,12 +1202,26 @@ class Controller:
                         return best_candidate
                     repairs += 1
                     focused_read = False
-                    feedback = test_failure_prescription(verdict.checks, task.files)
-                    # Keep original task + latest candidate/failure only. Earlier
-                    # tool exchanges and failed patches cannot grow each round.
+                    feedback = test_failure_prescription(
+                        verdict.checks, task.files, max_bytes=1250 if direct else 1500,
+                        patch=result.get("patch", "") if direct else "",
+                    )
+                    # Keep one fixed baseline and only the latest candidate/failure.
+                    previous = {'patch': result.get('patch', '')}
+                    if direct and parsed_result.get("edits"):
+                        previous = {"edits": [
+                            {key: edit[key] for key in ("file", "search", "replace")}
+                            for edit in parsed_result["edits"]
+                        ]}
+                        feedback["instruction"] += (
+                            " The scratch copy was discarded. Use search from the ORIGINAL file, "
+                            "not code from the failed replacement. Return the complete corrected edits."
+                        )
+                        if previous_failed_patch == result["patch"]:
+                            feedback["instruction"] += " The patch is unchanged and failed. Choose a different implementation."
+                        previous_failed_patch = result["patch"]
                     messages = [*initial_messages,
-                                {'role': 'assistant', 'content': json.dumps({
-                                    'patch': result.get('patch', '')}, ensure_ascii=False)},
+                                {'role': 'assistant', 'content': json.dumps(previous, ensure_ascii=False)},
                                 {'role': 'user', 'content': json.dumps(feedback, ensure_ascii=False)}]
                     last_patch.clear()
                     seen_calls.clear()

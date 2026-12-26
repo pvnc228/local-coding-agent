@@ -665,6 +665,43 @@ def test_s20_csharp_replace_with_lost_closing_paren_is_flagged():
     ), diagnostic
 
 
+@pytest.mark.parametrize("content,kind,starts_object", [
+    ("A description with {code}", "json_syntax", False),
+    ('  {"patch":"edits":[]}', "json_syntax", True),
+    ("[]", "not_object", False),
+    (" ", "empty", False),
+])
+def test_final_parse_error_distinguishes_response_shapes(workspace, content, kind, starts_object):
+    model = ScriptedModel([{"message": {"role": "assistant", "content": content}}, _candidate()])
+    result = Controller(model, str(workspace)).run(_task())
+    assert result["status"] == "accepted"
+    error, = [e for e in result["audit"] if e["event"] == "final_parse_error"]
+    assert error["kind"] == kind
+    assert error["starts_with_object"] is starts_object
+
+
+@pytest.mark.parametrize("key,reason,expected", [
+    ("finish_reason", "length", "length"),
+    ("done_reason", "length", "length"),
+    ("finish_reason", "stop", "stop"),
+    ("finish_reason", "private-value", "other"),
+])
+def test_final_parse_diagnostics_do_not_expose_model_text(workspace, key, reason, expected):
+    content = '{"summary":"private-value'
+    response = {"message": {"role": "assistant", "content": content}, key: reason}
+    model = ScriptedModel([response, response])
+    result = Controller(model, str(workspace), max_retries=1).run(_task())
+    assert result["status"] == "failed"
+    audit = result["audit"]
+    assert "private-value" not in json.dumps(audit)
+    responses = [e for e in audit if e["event"] == "model_response"]
+    assert [e["finish_reason"] for e in responses] == [expected, expected]
+    errors = [e for e in audit if e["event"] == "final_parse_error"]
+    assert [e["turn"] for e in errors] == [1, 2]
+    assert all(e["content_chars"] == len(content) and e["kind"] == "json_syntax"
+               and e["position"] == 11 for e in errors)
+
+
 @pytest.mark.xfail(
     reason="S20: finish_reason=length is not distinguished from generic invalid_json",
     strict=True,
@@ -716,3 +753,99 @@ def test_s20_finish_reason_length_triggers_truncated_short_retry(workspace):
     limited_events = _audit_events(limited_result)
     assert limited_events.count("retry") == 1
     assert limited_events.count("escalation") == 1
+
+
+_QUOTED_CHECK = 'python -B -c "import sys; sys.exit(7)"'
+_ESCAPED_CHECK = _QUOTED_CHECK.replace('"', '\\"')
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_check_quotes_select_existing_check_before_deduplication(workspace, as_json):
+    args = {"command": _ESCAPED_CHECK}
+    first = _tool_call("run_tests", args)
+    if as_json:
+        first["message"]["tool_calls"][0]["function"]["arguments"] = json.dumps(args)
+    model = ScriptedModel([first, _tool_call("run_tests", {"command": _QUOTED_CHECK})])
+    task = _task(('python -B -c "print(0)"', _QUOTED_CHECK))
+    result = Controller(model, str(workspace), recover_check_quotes=True, max_turns=2).run(task)
+    events = _audit_events(result)
+    assert events.count("check_quotes_recovered") == 1
+    assert "tool_policy_error" not in events
+    assert "run_tests_before_patch_failed" in events
+    assert "tool_call_repeat_instruction" in events
+    checks = [e for e in result["audit"] if e["event"] == "post_apply_check"]
+    assert [(e["command"], e["exit_code"]) for e in checks] == [(_QUOTED_CHECK, 7)]
+    assert _request_tool_payloads(model, 1)[0]["error_code"] == "propose_patch_first"
+
+
+@pytest.mark.parametrize("command", [
+    _ESCAPED_CHECK + " --more", _ESCAPED_CHECK + " ", _ESCAPED_CHECK + "\n",
+    _ESCAPED_CHECK.replace('\\"', '"', 1), _ESCAPED_CHECK.replace("7", "0"),
+    _ESCAPED_CHECK.replace('"', '\\"'), _ESCAPED_CHECK.replace(" ", "  ", 1),
+    None, ["not a string"],
+])
+def test_check_quotes_never_accepts_other_variations(workspace, command):
+    model = ScriptedModel([_tool_call("run_tests", {"command": command})])
+    result = Controller(model, str(workspace), recover_check_quotes=True, max_turns=1).run(
+        _task((_QUOTED_CHECK,)))
+    events = _audit_events(result)
+    assert "tool_policy_error" in events
+    assert "check_quotes_recovered" not in events
+    assert "scratch_created" not in events
+
+
+@pytest.mark.parametrize("options", [{}, {"recover_check_quotes": True, "max_repair_rounds": 0}])
+def test_check_quotes_requires_opt_in_and_scratch(workspace, options):
+    model = ScriptedModel([_tool_call("run_tests", {"command": _ESCAPED_CHECK})])
+    result = Controller(model, str(workspace), max_turns=1, **options).run(_task((_QUOTED_CHECK,)))
+    assert "tool_policy_error" in _audit_events(result)
+    assert "check_quotes_recovered" not in _audit_events(result)
+
+
+def test_check_quotes_preserves_exact_precedence_and_windows_paths(workspace, monkeypatch):
+    import local_coding_agent.controller._controller as controller_module
+    from local_coding_agent.controller._scratch import ScratchVerdict
+
+    command = r'dotnet test "C:\src\new\test.csproj" --filter "Name=Example"'
+    escaped = command.replace('"', '\\"')
+    seen = []
+
+    def observe(root, patch, task, **kwargs):
+        seen.append(task.checks)
+        return ScratchVerdict(detail="no execution in this path test")
+
+    monkeypatch.setattr(controller_module, "verify_in_scratch", observe)
+    for allowed in [(command, escaped), (command,)]:
+        model = ScriptedModel([_tool_call("run_tests", {"command": escaped})])
+        Controller(model, str(workspace), recover_check_quotes=True, max_turns=1).run(_task(allowed))
+    assert seen == [(escaped,), (command,)]
+
+
+@pytest.mark.parametrize("command", [_QUOTED_CHECK, _ESCAPED_CHECK])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_check_quotes_respects_blocked_run_tests_in_scratch(workspace, command, enabled):
+    model = ScriptedModel([_tool_call("run_tests", {"command": command})])
+    result = Controller(model, str(workspace), recover_check_quotes=enabled, max_turns=1,
+                        blocked_tools={"run_tests"}).run(_task((_QUOTED_CHECK,)))
+    events = _audit_events(result)
+    assert "scratch_created" not in events
+    assert "check_quotes_recovered" not in events
+    assert any(e["event"] == "tool_policy_error" and "blocked" in e["error"] for e in result["audit"])
+
+
+def test_check_quotes_rechecks_after_patch_changes_scratch_input(workspace):
+    command = 'python -B -c "from src.allowed import VALUE; assert VALUE == 43"'
+    escaped = command.replace('"', chr(92) + '"')
+    model = ScriptedModel([
+        _tool_call("run_tests", {"command": escaped}),
+        _tool_call("propose_patch", EDIT_ARGS),
+        _tool_call("run_tests", {"command": command}),
+    ])
+    result = Controller(model, str(workspace), recover_check_quotes=True, max_turns=3).run(
+        _task((command,)))
+    checks = [e for e in result["audit"] if e["event"] == "post_apply_check"]
+    assert [e["exit_code"] for e in checks[:2]] == [1, 0]
+    assert checks[0]["patch_sha256"] != checks[1]["patch_sha256"]
+    assert "tool_call_skipped_duplicate" not in _audit_events(result)
+    assert result["status"] == "accepted"
+    assert (workspace / "src/allowed.py").read_text() == "VALUE = 42\n"

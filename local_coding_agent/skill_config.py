@@ -213,6 +213,12 @@ local-agent delegate --task task.json --speculative-drafts 2 --json
 local-agent delegate --task task.json --model qwen2.5-coder:7b --json
 # Repair is on by default; disable it explicitly for the old format-only path:
 local-agent delegate --task task.json --repair-rounds 0 --json
+# Experimental recovery of a redundant patch label before edits requires checks, positive repair rounds and single strategy.
+local-agent delegate --task task.json --recover-edits-json --json
+# Experimental matching of escaped quotes in run_tests uses the same prerequisites and only runs listed checks.
+local-agent delegate --task task.json --recover-check-quotes --json
+# Experimental structured edits after reading one complete file. Requires checks, positive repair rounds and single strategy.
+local-agent delegate --task task.json --direct-edits --json
 local-agent delegate --task task.json --samples 3 --repair-rounds 2 --max-model-calls 20 --json
 local-agent delegate --task task.json --strategy plan --json
 local-agent delegate --task task.json --strategy tests --json

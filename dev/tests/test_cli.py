@@ -455,6 +455,28 @@ class CliTests(unittest.TestCase):
             code = handle_subcommand(args)
             self.assertEqual(code, 0)
 
+    def test_cli_check_quotes_opt_in(self):
+        from local_coding_agent.cli import handle_subcommand
+
+        parser = build_parser()
+        self.assertFalse(parser.parse_args(["delegate"]).recover_check_quotes)
+        task = {"id": "test", "goal": "check", "files": ["a.py"], "checks": ["python -V"]}
+        for extra in (["--repair-rounds", "0"], ["--strategy", "plan"], []):
+            args = parser.parse_args(["delegate", "--task", json.dumps(task), "--json",
+                                      "--recover-check-quotes", *extra])
+            with mock.patch("local_coding_agent.cli._handlers.Controller") as controller, \
+                    mock.patch("local_coding_agent.cli._handlers.build_client"), \
+                    mock.patch("local_coding_agent.cli._handlers.append_stats"), \
+                    contextlib.redirect_stdout(io.StringIO()) as buf:
+                controller.return_value.run.return_value = {"status": "failed"}
+                code = handle_subcommand(args)
+            if extra:
+                self.assertEqual(code, 1)
+                self.assertIn("--recover-check-quotes", json.loads(buf.getvalue())["error"]["message"])
+                controller.assert_not_called()
+            else:
+                self.assertTrue(controller.call_args.kwargs["recover_check_quotes"])
+
     def test_cli_speculative_drafts_flag(self):
         args = build_parser().parse_args(
             ["delegate", "--task", "{}", "--speculative-drafts", "2"]
@@ -740,14 +762,16 @@ class CliTests(unittest.TestCase):
     def test_cli_init_agent_codex_write_then_refuses_duplicate(self):
         import contextlib
         import io
-        import os
+        import pytest
 
         from local_coding_agent.cli import handle_subcommand
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # Restoring all of os.environ drops empty Git config values on Windows.
+        with tempfile.TemporaryDirectory() as temp_dir, pytest.MonkeyPatch.context() as env:
+            env.setenv("CODEX_HOME", temp_dir)
             args = build_parser().parse_args(["init-agent", "--agent", "codex", "--write"])
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}), contextlib.redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf):
                 code = handle_subcommand(args)
             self.assertEqual(code, 0)
             config_path = Path(temp_dir) / "config.toml"
@@ -756,7 +780,7 @@ class CliTests(unittest.TestCase):
             self.assertIn('base_url = "http://127.0.0.1:8767/v1"', config)
 
             buf2 = io.StringIO()
-            with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}), contextlib.redirect_stdout(buf2):
+            with contextlib.redirect_stdout(buf2):
                 code2 = handle_subcommand(args)
             self.assertEqual(code2, 1)
             self.assertIn("already defines", buf2.getvalue())
